@@ -6646,7 +6646,7 @@ def signed_post_json(server: str, secret: str, path: str, payload: Dict) -> Dict
     return value
 
 
-def _run_action_command(cmd: List[str]) -> Tuple[bool, str]:
+def _run_action_command(cmd: List[str], *, timeout: float = 90) -> Tuple[bool, str]:
     if cmd and cmd[0] == _RUNMAN_EXEC_SENTINEL:
         if len(cmd) != 4:
             return False, "invalid Runman guest execution request"
@@ -6658,7 +6658,7 @@ def _run_action_command(cmd: List[str]) -> Tuple[bool, str]:
             env = os.environ.copy()
             env["CONTAINER_HOST"] = f"unix://{socket_path}"
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=90)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)[:500]
     message = (result.stdout or result.stderr or "").strip()
@@ -8736,6 +8736,7 @@ def execute_security_action(action: Dict) -> Tuple[bool, str]:
                 container_name, instance_id, threshold, metric_tcp_active,
             )
         if runtime_kind == "incus":
+            project = project or "default"
             allowed, guard_message = incus_health.stop_preflight(runtime_bin, project, container_name)
             if not allowed:
                 return False, guard_message
@@ -8751,8 +8752,14 @@ def execute_security_action(action: Dict) -> Tuple[bool, str]:
         if (fresh.get('valid') is not True or fresh.get('epoch') != params.get('metric_epoch')
                 or current <= threshold):
             return False, 'automatic stop cancelled: container restarted, recovered or fresh evidence unavailable'
-        command = _runtime_base(runtime_bin, project) + ["stop", container_name]
-        ok, message = _run_action_command(command)
+        if runtime_kind == "incus":
+            command = _runtime_base(runtime_bin, project) + ["stop", "--timeout", "30", container_name]
+            ok, message = _run_action_command(command, timeout=60)
+            if not ok:
+                return False, f"Incus stop could not be confirmed: {message}. Check incus operation list before retrying."
+        else:
+            command = _runtime_base(runtime_bin, project) + ["stop", container_name]
+            ok, message = _run_action_command(command)
         if ok:
             count = int(params.get("connection_count") or 0)
             duration = int(params.get("duration_seconds") or 0)

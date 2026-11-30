@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -2312,11 +2312,12 @@ fn execute_stop_container(req: &ActionRequest) -> ActionReceipt {
         if let Err(msg) = incus_stop_preflight(proj, target) {
             return ActionReceipt::failed(req.id, &req.action_type, msg);
         }
+        return match stop_incus_container(proj, target) {
+            Ok(()) => ActionReceipt::succeeded(req.id, &req.action_type, format!("incus stopped {target}")),
+            Err(message) => ActionReceipt::failed(req.id, &req.action_type, message),
+        };
     }
     let mut cmd = Command::new(&runtime);
-    if runtime == "incus" && !req.project.is_empty() && is_safe_container_target(&req.project) {
-        cmd.arg("--project").arg(&req.project);
-    }
     cmd.arg("stop").arg(target);
     match cmd.output() {
         Ok(out) if out.status.success() => {
@@ -2328,6 +2329,21 @@ fn execute_stop_container(req: &ActionRequest) -> ActionReceipt {
             format!("{runtime} stop failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
         ),
         Err(err) => ActionReceipt::failed(req.id, &req.action_type, format!("unable to execute {runtime} stop: {err}")),
+    }
+}
+
+fn stop_incus_container(project: &str, name: &str) -> Result<(), String> {
+    let mut cmd = Command::new("incus");
+    cmd.args(["--project", project, "stop", "--timeout", "30", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match run_incus_command(&mut cmd, Duration::from_secs(60)) {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((_, stderr)) => Err(format!("incus stop failed: {}", String::from_utf8_lossy(&stderr).trim())),
+        Err("timeout") => Err(format!(
+            "Incus stop of {project}/{name} timed out after 60s; operation may still be active. Check incus operation list before retrying."
+        )),
+        Err(reason) => Err(format!("unable to execute incus stop: {reason}")),
     }
 }
 
@@ -2407,61 +2423,14 @@ pub(crate) fn run_incus_cli_scan(
     for arg in extra_args {
         cmd.arg(arg);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let timeout = Duration::from_secs_f64(timeout_secs.clamp(1.0, 15.0));
     let started = Instant::now();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return app_guard::incus_health::IncusScan::unavailable(
-                "command_unavailable",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-        }
-        Err(_) => {
-            return app_guard::incus_health::IncusScan::unavailable(
-                "command_failed",
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-        }
-    };
-    let reader_handle = child.stdout.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut pipe).take(8 * 1024 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let deadline = started + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return app_guard::incus_health::IncusScan::unavailable(
-                    "command_failed",
-                    started.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
-        }
-    };
+    let result = run_incus_command(&mut cmd, timeout);
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let raw_bytes = reader_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let Some(exit_status) = status else {
-        return app_guard::incus_health::IncusScan::unavailable("timeout", latency_ms);
+    let (exit_status, raw_bytes) = match result {
+        Ok(output) => output,
+        Err(reason) => return app_guard::incus_health::IncusScan::unavailable(reason, latency_ms),
     };
     let stdout = String::from_utf8_lossy(&raw_bytes);
     app_guard::incus_health::IncusScan::from_cli_output(
@@ -2470,6 +2439,56 @@ pub(crate) fn run_incus_cli_scan(
         latency_ms,
         "command_failed",
     )
+}
+
+// Callers pipe exactly one stream so scans can capture JSON and actions can
+// return error details without allowing child output to block the deadline.
+fn run_incus_command(cmd: &mut Command, timeout: Duration) -> Result<(ExitStatus, Vec<u8>), &'static str> {
+    fn read_pipe(pipe: impl std::io::Read) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let _ = pipe.take(8 * 1024 * 1024).read_to_end(&mut bytes);
+        bytes
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.stdin(Stdio::null()).spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "command_unavailable"
+        } else {
+            "command_failed"
+        }
+    })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let reader = thread::spawn(move || {
+        if let Some(pipe) = stdout {
+            read_pipe(pipe)
+        } else {
+            stderr.map(read_pipe).unwrap_or_default()
+        }
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => break Err("timeout"),
+            Err(_) => break Err("command_failed"),
+        }
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(reason) => {
+            let _ = child.kill();
+            // Reap the local CLI without blocking the action deadline.
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(reason);
+        }
+    };
+    let bytes = reader.join().map_err(|_| "command_failed")?;
+    Ok((status, bytes))
 }
 
 fn incus_stop_preflight(project: &str, name: &str) -> Result<(), String> {

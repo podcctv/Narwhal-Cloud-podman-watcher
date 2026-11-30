@@ -162,6 +162,15 @@ fn test_incus_unavailable_and_stop_preflight() {
         "",
     );
     assert!(evaluate_incus_stop_preflight(&ok_inst, &busy_ops, "default", "c1", &cfg).is_err());
+    let pending_ops = IncusScan::from_cli_output(
+        true,
+        r#"[{"id":"op2","status_code":105,"description":"Stopping instance","resources":{"instances":["/1.0/instances/c1"]}}]"#,
+        50.0,
+        "",
+    );
+    assert!(evaluate_incus_stop_preflight(&ok_inst, &pending_ops, "default", "c1", &cfg)
+        .unwrap_err()
+        .contains("op2"));
 }
 
 // -----------------------------------------------------------------------

@@ -120,12 +120,12 @@ def _instance_uuid(instance):
     return str(config.get("volatile.uuid") or "").strip()[:100]
 
 
-def _operation_is_running(operation):
+def _operation_is_active(operation):
     status = str(operation.get("status") or "").strip().lower()
-    if status == "running":
+    if status in {"running", "pending", "cancelling"}:
         return True
     try:
-        return int(operation.get("status_code")) == 103
+        return int(operation.get("status_code")) in {103, 104, 105}
     except (TypeError, ValueError):
         return False
 
@@ -260,7 +260,7 @@ def build_snapshot(instance_scan, operation_scan, project="all", now=None):
     stuck_operations = []
     stuck_after = stuck_operation_seconds()
     for operation in operation_rows:
-        if not _operation_is_running(operation):
+        if not _operation_is_active(operation):
             continue
         action = _lifecycle_action(operation)
         if not action:
@@ -431,7 +431,7 @@ def stop_preflight(runtime, project, name):
         return False, "Incus stop skipped: operation query is slow; leave lifecycle state untouched"
     target_key = (project, name)
     for operation in operations.get("items", []):
-        if not _operation_is_running(operation) or not _lifecycle_action(operation):
+        if not _operation_is_active(operation) or not _lifecycle_action(operation):
             continue
         targets = _operation_targets(operation, project)
         if not targets or any((target["project"], target["name"]) == target_key for target in targets):

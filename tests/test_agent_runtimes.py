@@ -2250,7 +2250,9 @@ class SecurityTelemetryTests(unittest.TestCase):
             ok, message = agent.execute_security_action(action)
         self.assertTrue(ok)
         self.assertEqual(message, "stopped")
-        self.assertEqual(runner.call_args.args[0], ["incus", "--project", "default", "stop", "node1"])
+        runner.assert_called_once_with(
+            ["incus", "--project", "default", "stop", "--timeout", "30", "node1"], timeout=60
+        )
 
     def test_security_summary_detects_http_cc_signals(self):
         access_stats = {

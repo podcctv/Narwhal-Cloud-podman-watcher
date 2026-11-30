@@ -251,25 +251,18 @@ fn instance_uuid(instance: &JsonVal) -> String {
     truncate_chars(raw, 100)
 }
 
-fn operation_is_running(operation: &JsonVal) -> bool {
+fn operation_is_active(operation: &JsonVal) -> bool {
     if operation
         .get_str("status")
-        .map(|s| s.trim().eq_ignore_ascii_case("running"))
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "running" | "pending" | "cancelling"))
         == Some(true)
     {
         return true;
     }
-    if operation.get_i64("status_code") == Some(103) {
-        return true;
-    }
-    if operation
-        .get_str("status_code")
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        == Some(103)
-    {
-        return true;
-    }
-    false
+    let code = operation.get_i64("status_code").or_else(|| {
+        operation.get_str("status_code").and_then(|s| s.trim().parse().ok())
+    });
+    matches!(code, Some(103..=105))
 }
 
 pub fn incus_lifecycle_action(operation: &JsonVal) -> Option<&'static str> {
@@ -610,7 +603,7 @@ pub fn build_incus_snapshot(
     let stuck_after = cfg.stuck_operation_seconds;
 
     for op in &operation_rows {
-        if !operation_is_running(op) {
+        if !operation_is_active(op) {
             continue;
         }
         let Some(action) = incus_lifecycle_action(op) else {
@@ -1092,7 +1085,7 @@ pub fn evaluate_incus_stop_preflight(
         return Err("Incus stop skipped: operation query is slow; leave lifecycle state untouched".to_string());
     }
     for op in &operation_scan.items {
-        if !operation_is_running(op) || incus_lifecycle_action(op).is_none() {
+        if !operation_is_active(op) || incus_lifecycle_action(op).is_none() {
             continue;
         }
         let targets = operation_targets(op, proj);

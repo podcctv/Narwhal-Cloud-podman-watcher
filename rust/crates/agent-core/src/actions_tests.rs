@@ -1,5 +1,20 @@
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn incus_cli_wait_returns_on_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        assert_eq!(
+            run_incus_command(&mut cmd, Duration::from_millis(50)).unwrap_err(),
+            "timeout"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn test_parse_poll_actions_and_receipt_serialization() {
         let poll_json = r#"{
