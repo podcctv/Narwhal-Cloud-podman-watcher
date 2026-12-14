@@ -1,4 +1,5 @@
 """Signed incremental abuse events and administrator-reviewed network release."""
+import asyncio
 import json
 import re
 import time
@@ -252,29 +253,38 @@ def attach(app, db, verify_signature, signed_response, process_alerts, sync_bots
             raise HTTPException(400, 'invalid event payload')
         alert = normalized_alert(payload.get('alert'))
         now = int(time.time())
-        conn = db()
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            host = conn.execute('SELECT node_id FROM hosts WHERE host_id=?', (host_id,)).fetchone()
-            if not host or not node_id or host['node_id'] != node_id:
-                raise HTTPException(403, 'event belongs to another node')
-            process_alerts(conn, host_id, now, [alert], partial=True)
-            record = conn.execute("SELECT id FROM security_alerts WHERE host_id=? AND runtime=? AND project=? AND container_name=? AND alert_type='prohibited_activity' AND json_extract(details_json,'$.instance_id')=? ORDER BY last_seen DESC LIMIT 1",
-                                  (host_id, alert['runtime'], alert['project'], alert['container_name'], alert['instance_id'])).fetchone()
-            conn.execute('''INSERT INTO network_quarantines VALUES(?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(host_id,runtime,project,container_name,instance_id) DO UPDATE SET
-                alert_id=excluded.alert_id,status=excluded.status,updated_at=excluded.updated_at''',
-                         (host_id, alert['runtime'], alert['project'], alert['container_name'], alert['instance_id'], record['id'], alert['network_quarantine']['status'], now, now))
-            conn.commit()
-        finally:
-            conn.close()
-        sync_bots(host_id, now)
-        conn = db()
-        try:
-            delivery = telegram_delivery(conn, record['id'])
-        finally:
-            conn.close()
-        return signed_response({'ok': True, 'alert_id': record['id'], 'telegram_delivery': delivery}, x_timestamp)
+
+        def _record_event_sync() -> int:
+            conn = db()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                host = conn.execute('SELECT node_id FROM hosts WHERE host_id=?', (host_id,)).fetchone()
+                if not host or not node_id or host['node_id'] != node_id:
+                    raise HTTPException(403, 'event belongs to another node')
+                process_alerts(conn, host_id, now, [alert], partial=True)
+                record = conn.execute("SELECT id FROM security_alerts WHERE host_id=? AND runtime=? AND project=? AND container_name=? AND alert_type='prohibited_activity' AND json_extract(details_json,'$.instance_id')=? ORDER BY last_seen DESC LIMIT 1",
+                                      (host_id, alert['runtime'], alert['project'], alert['container_name'], alert['instance_id'])).fetchone()
+                conn.execute('''INSERT INTO network_quarantines VALUES(?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(host_id,runtime,project,container_name,instance_id) DO UPDATE SET
+                    alert_id=excluded.alert_id,status=excluded.status,updated_at=excluded.updated_at''',
+                             (host_id, alert['runtime'], alert['project'], alert['container_name'], alert['instance_id'], record['id'], alert['network_quarantine']['status'], now, now))
+                conn.commit()
+                return int(record['id'])
+            finally:
+                conn.close()
+
+        alert_id = await asyncio.to_thread(_record_event_sync)
+        await asyncio.to_thread(sync_bots, host_id, now)
+
+        def _read_delivery_sync() -> dict:
+            conn = db()
+            try:
+                return telegram_delivery(conn, alert_id)
+            finally:
+                conn.close()
+
+        delivery = await asyncio.to_thread(_read_delivery_sync)
+        return signed_response({'ok': True, 'alert_id': alert_id, 'telegram_delivery': delivery}, x_timestamp)
 
     @app.get('/api/v1/security/quarantines')
     def quarantines():
@@ -305,14 +315,20 @@ def attach(app, db, verify_signature, signed_response, process_alerts, sync_bots
         payload = await request.json()
         if not isinstance(payload, dict) or payload.get('confirmed') is not True:
             raise HTTPException(400, 'explicit review confirmation required')
-        conn = db()
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            action, queued = queue_release(conn, alert_id, str(getattr(request.state, 'dashboard_user', 'admin')), queue)
-            conn.commit()
-            return JSONResponse({'ok': True, 'queued': queued, 'action_id': action['id']}, status_code=202 if queued else 200)
-        finally:
-            conn.close()
+        dashboard_user = str(getattr(request.state, 'dashboard_user', 'admin'))
+
+        def _release_sync():
+            conn = db()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                action, queued = queue_release(conn, alert_id, dashboard_user, queue)
+                conn.commit()
+                return action['id'], queued
+            finally:
+                conn.close()
+
+        action_id, queued = await asyncio.to_thread(_release_sync)
+        return JSONResponse({'ok': True, 'queued': queued, 'action_id': action_id}, status_code=202 if queued else 200)
 
     @app.post('/api/v1/security/alerts/{alert_id}/confirm-container-replaced')
     async def confirm_container_replaced(alert_id: int, request: Request):
@@ -321,14 +337,18 @@ def attach(app, db, verify_signature, signed_response, process_alerts, sync_bots
         payload = await request.json()
         if not isinstance(payload, dict) or payload.get('confirmed') is not True:
             raise HTTPException(400, 'explicit replacement review confirmation required')
-        conn = db()
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            action, queued = queue_replacement_review(
-                conn, alert_id, str(getattr(request.state, 'dashboard_user', 'admin')), queue,
-            )
-            conn.commit()
-            return JSONResponse({'ok': True, 'queued': queued, 'action_id': action['id']}, status_code=202 if queued else 200)
-        finally:
-            conn.close()
+        dashboard_user = str(getattr(request.state, 'dashboard_user', 'admin'))
+
+        def _replace_sync():
+            conn = db()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                action, queued = queue_replacement_review(conn, alert_id, dashboard_user, queue)
+                conn.commit()
+                return action['id'], queued
+            finally:
+                conn.close()
+
+        action_id, queued = await asyncio.to_thread(_replace_sync)
+        return JSONResponse({'ok': True, 'queued': queued, 'action_id': action_id}, status_code=202 if queued else 200)
 

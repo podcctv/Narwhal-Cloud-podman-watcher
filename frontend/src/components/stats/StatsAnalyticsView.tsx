@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   BarChart3,
   RefreshCw,
@@ -26,24 +26,16 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  const loadData = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await api.getStats(minutes);
-      setStats(data);
-    } catch (err: any) {
-      const message = err?.message || String(err);
-      setError(message);
-      onToast('error', `加载统计数据失败：${message}`);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const requestSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    loadData();
+    isMountedRef.current = true;
+    void loadWithMinutes(720);
+    return () => {
+      isMountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
   }, []);
 
   const presets = [
@@ -55,20 +47,30 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
   ];
 
   const loadWithMinutes = async (targetMinutes: number) => {
-    setMinutes(targetMinutes);
+    const safeMinutes = Number.isFinite(targetMinutes)
+      ? Math.min(10080, Math.max(5, Math.round(targetMinutes)))
+      : 720;
+    const reqSeq = ++requestSeqRef.current;
+    setMinutes(safeMinutes);
     setLoading(true);
     setError(null);
     try {
-      const data = await api.getStats(targetMinutes);
+      const data = await api.getStats(safeMinutes);
+      if (!isMountedRef.current || reqSeq !== requestSeqRef.current) return;
       setStats(data);
     } catch (err: any) {
+      if (!isMountedRef.current || reqSeq !== requestSeqRef.current) return;
       const message = err?.message || String(err);
       setError(message);
       onToast('error', `加载统计数据失败：${message}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
+
+  const loadData = () => void loadWithMinutes(minutes);
 
   return (
     <div className="space-y-6 text-[#0b1636]">
@@ -247,7 +249,7 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
               {(stats?.cpu_top || []).map((row, idx) => (
                 <tr key={idx}>
                   <td className="px-5 py-3 text-[#31485e]">{row.host_id}</td>
-                  <td className="px-5 py-3 text-[#506483]">{row.runtime}</td>
+                  <td className="px-5 py-3 text-[#506483]">{row.runtime_label || row.runtime}</td>
                   <td className="px-5 py-3 font-bold text-[#0b1636]">{row.container_name}</td>
                   <td className="px-5 py-3 text-right font-bold text-[#087bff] tabular-nums">
                     {fmtNumber(row.avg_cpu)}%
@@ -295,7 +297,7 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="truncate font-mono text-xs text-[#506483]">
-                    {row.host_id} · {row.runtime}
+                    {row.host_id} · {row.runtime_label || row.runtime}
                   </p>
                   <p className="mt-1 truncate text-sm font-bold text-[#0b1636]">{row.container_name}</p>
                 </div>
@@ -351,7 +353,7 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
               {(stats?.traffic_top || []).map((row, idx) => (
                 <tr key={idx}>
                   <td className="px-5 py-3 text-[#31485e]">{row.host_id}</td>
-                  <td className="px-5 py-3 text-[#506483]">{row.runtime}</td>
+                  <td className="px-5 py-3 text-[#506483]">{row.runtime_label || row.runtime}</td>
                   <td className="px-5 py-3 font-bold text-[#0b1636]">{row.container_name}</td>
                   <td className="px-5 py-3 text-right font-semibold text-[#147468] tabular-nums">
                     {fmtBytes(row.total_rx_bytes)}
@@ -402,7 +404,7 @@ export const StatsAnalyticsView: React.FC<StatsAnalyticsViewProps> = ({
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="truncate font-mono text-xs text-[#506483]">
-                    {row.host_id} · {row.runtime}
+                    {row.host_id} · {row.runtime_label || row.runtime}
                   </p>
                   <p className="mt-1 truncate text-sm font-bold text-[#0b1636]">{row.container_name}</p>
                 </div>

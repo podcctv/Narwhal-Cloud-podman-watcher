@@ -16,11 +16,39 @@ export const ResourceChart: React.FC<ResourceChartProps> = ({ history }) => {
   const chartInstance = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
-    if (!chartRef.current) return;
+    const el = chartRef.current;
+    if (!el) return;
 
-    if (!chartInstance.current) {
-      chartInstance.current = echarts.init(chartRef.current);
+    const instance = echarts.init(el);
+    chartInstance.current = instance;
+
+    const resizeChart = () => {
+      if (!instance.isDisposed() && el.clientWidth > 0 && el.clientHeight > 0) {
+        instance.resize();
+      }
+    };
+
+    window.addEventListener('resize', resizeChart);
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(resizeChart);
+      resizeObserver.observe(el);
     }
+
+    return () => {
+      window.removeEventListener('resize', resizeChart);
+      resizeObserver?.disconnect();
+      instance.dispose();
+      if (chartInstance.current === instance) {
+        chartInstance.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const instance = chartInstance.current;
+    if (!instance || instance.isDisposed()) return;
 
     const timestamps = history.map((h) => h.timestamp_iso_utc8?.split(' ')[1] || '');
     const cpuSeries = history.map((h) => Number((h.cpu_percent || 0).toFixed(2)));
@@ -116,32 +144,8 @@ export const ResourceChart: React.FC<ResourceChartProps> = ({ history }) => {
       ],
     };
 
-    chartInstance.current.setOption(option);
-
-    const handleResize = () => chartInstance.current?.resize();
-    window.addEventListener('resize', handleResize);
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && chartRef.current) {
-      resizeObserver = new ResizeObserver(() => {
-        chartInstance.current?.resize();
-      });
-      resizeObserver.observe(chartRef.current);
-    }
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      resizeObserver?.disconnect();
-    };
+    instance.setOption(option);
   }, [history]);
-
-  // Clean up ECharts instance on unmount to prevent memory leaks
-  useEffect(() => {
-    return () => {
-      chartInstance.current?.dispose();
-      chartInstance.current = null;
-    };
-  }, []);
 
   return <div ref={chartRef} className="h-56 w-full" />;
 };

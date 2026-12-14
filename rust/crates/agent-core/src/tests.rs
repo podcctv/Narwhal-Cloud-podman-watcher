@@ -2093,3 +2093,112 @@ fn test_poll_resource_limits_emits_manual_resource_limits_telemetry() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_compute_all_container_unique_ips_state_hex_and_batch_conntrack() {
+    let c1 = ContainerSample {
+        id: "c1".to_string(),
+        stable_id: "c1".to_string(),
+        name: "c1".to_string(),
+        image: "alpine".to_string(),
+        runtime: "incus".to_string(),
+        runtime_bin: "incus".to_string(),
+        project: "default".to_string(),
+        pid: Some(100),
+        status: "running".to_string(),
+        instance_id: String::new(),
+        network_addresses: vec!["10.0.0.2/24".to_string()],
+        pid_metrics_json: None,
+        socket_tables_json: Some(
+            r#"{"available":true,"malformed":false,"listening_ports":[443],"udp_listening_ports":[],"tcp_entries":[{"proto":"tcp","local_ip":"0.0.0.0","local_port":443,"remote_ip":"198.51.100.99","remote_port":0,"state_hex":"0A","inode":1},{"proto":"tcp","local_ip":"10.0.0.2","local_port":443,"remote_ip":"203.0.113.10","remote_port":55555,"state_hex":"03","inode":2},{"proto":"tcp","local_ip":"10.0.0.2","local_port":45000,"remote_ip":"198.51.100.20","remote_port":80,"state_hex":"01","inode":3}],"udp_entries":[]}"#.to_string(),
+        ),
+        cgroup_metrics_json: None,
+    };
+    let c2 = ContainerSample {
+        id: "c2".to_string(),
+        stable_id: "c2".to_string(),
+        name: "c2".to_string(),
+        image: "alpine".to_string(),
+        runtime: "incus".to_string(),
+        runtime_bin: "incus".to_string(),
+        project: "default".to_string(),
+        pid: Some(101),
+        status: "running".to_string(),
+        instance_id: String::new(),
+        network_addresses: vec!["10.0.0.3".to_string()],
+        pid_metrics_json: None,
+        socket_tables_json: None,
+        cgroup_metrics_json: None,
+    };
+
+    let conntrack = vec![
+        ConntrackEntry {
+            proto: "tcp",
+            state: "ESTABLISHED".to_string(),
+            src: "192.0.2.1".to_string(),
+            dst: "10.0.0.3".to_string(),
+            sport: 12345,
+            dport: 443,
+            reply_src: "10.0.0.3".to_string(),
+            reply_dst: "192.0.2.1".to_string(),
+            reply_sport: 443,
+            reply_dport: 12345,
+            unreplied: false,
+            original_packets: 1,
+            reply_packets: 1,
+        },
+        ConntrackEntry {
+            proto: "tcp",
+            state: "ESTABLISHED".to_string(),
+            src: "10.0.0.3".to_string(),
+            dst: "192.0.2.2".to_string(),
+            sport: 50000,
+            dport: 80,
+            reply_src: "192.0.2.2".to_string(),
+            reply_dst: "10.0.0.3".to_string(),
+            reply_sport: 80,
+            reply_dport: 50000,
+            unreplied: false,
+            original_packets: 1,
+            reply_packets: 1,
+        },
+    ];
+
+    let containers = vec![c1.clone(), c2.clone()];
+    let parsed = preparse_containers(&containers, None);
+    let batch = compute_all_container_unique_ips(&containers, Some(&parsed), &conntrack);
+    // c1: 0A listening entry ignored, 03 SYN_RECV -> inbound 1, 01 -> outbound 1
+    assert_eq!(batch[0], (1, 1));
+    // c2: 1 inbound, 1 outbound from conntrack
+    assert_eq!(batch[1], (1, 1));
+    assert_eq!(compute_container_unique_ips(&c1, &conntrack), batch[0]);
+    assert_eq!(compute_container_unique_ips(&c2, &conntrack), batch[1]);
+}
+
+#[test]
+fn test_access_log_tail_over_20k_lines_bounds_to_latest() {
+    let dir = std::env::temp_dir().join(format!("narwhal-log-20k-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("access.log");
+    fs::write(&log_path, "").unwrap();
+
+    let paths = vec![log_path.to_string_lossy().into_owned()];
+    let patterns = vec![".env".to_string()];
+    let mut states = HashMap::new();
+    let _ = collect_access_log_stats(&paths, 4 * 1024 * 1024, &patterns, 60.0, &mut states);
+
+    let mut batch = String::new();
+    for i in 0..20_500 {
+        batch.push_str(&format!(
+            "198.51.100.{} - - [16/Nov/2026:12:00:00 +0000] \"GET /ok HTTP/1.1\" 200 123\n",
+            (i % 200) + 1
+        ));
+    }
+    fs::write(&log_path, &batch).unwrap();
+    let summary =
+        collect_access_log_stats(&paths, 4 * 1024 * 1024, &patterns, 60.0, &mut states);
+    assert_eq!(summary.requests, 20_000);
+
+    let _ = fs::remove_dir_all(&dir);
+}

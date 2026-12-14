@@ -481,7 +481,8 @@ export const api = {
     const ranks = raw.ranks || {};
     const cpu_top = (ranks.avg_cpu_top10 || []).map((x: any) => ({
       host_id: x.host_id,
-      runtime: x.project ? `${x.runtime}/${x.project}` : x.runtime,
+      runtime: x.runtime,
+      runtime_label: x.project ? `${x.runtime}/${x.project}` : x.runtime,
       project: x.project,
       container_name: x.container_name,
       avg_cpu: Number(x.avg?.cpu_percent ?? x.avg_cpu ?? 0),
@@ -490,7 +491,8 @@ export const api = {
 
     const traffic_top = (ranks.traffic_top10 || []).map((x: any) => ({
       host_id: x.host_id,
-      runtime: x.project ? `${x.runtime}/${x.project}` : x.runtime,
+      runtime: x.runtime,
+      runtime_label: x.project ? `${x.runtime}/${x.project}` : x.runtime,
       project: x.project,
       container_name: x.container_name,
       total_rx_bytes: Number(x.traffic_bytes?.rx ?? x.total_rx_bytes ?? 0),

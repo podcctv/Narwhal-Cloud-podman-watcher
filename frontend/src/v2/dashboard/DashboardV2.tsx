@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useState, useEffect, useCallback } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useCallback, useMemo } from 'react';
 import { AlertTriangle, LoaderCircle, RotateCw } from 'lucide-react';
 import {
   ContainerItem,
@@ -27,6 +27,7 @@ const SettingsView = lazy(() => import('../../components/settings/SettingsView')
 const OperationsView = lazy(() => import('../../components/operations/OperationsView').then(module => ({ default: module.OperationsView })));
 const CommerceView = lazy(() => import('../../components/commerce/CommerceView').then(module => ({ default: module.CommerceView })));
 const FirewallView = lazy(() => import('../../components/firewall/FirewallView').then(module => ({ default: module.FirewallView })));
+const MemoTelemetrySection = React.memo(TelemetrySection);
 
 export type DashboardTab =
   | 'dashboard'
@@ -138,17 +139,27 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
       // container alert also needs an exact runtime/project/container match;
       // this prevents a stale alert or same-name container in another runtime
       // from becoming an actionable risk card.
+      const currentContainersByKey = new Map<string, ContainerItem[]>();
+      for (const container of currentContainers) {
+        if (!container.alerts?.stale && !container.alerts?.host_stale) {
+          const key = `${container.host_id}\0${container.runtime}\0${container.project || ''}\0${container.container_name}`;
+          const bucket = currentContainersByKey.get(key);
+          if (bucket) {
+            bucket.push(container);
+          } else {
+            currentContainersByKey.set(key, [container]);
+          }
+        }
+      }
       setActiveAlerts(alertItems.filter((alert) => {
         if (!alert.container_name) {
           const host = securityByHost.get(alert.host_id);
           return Boolean(host && !host.stale);
         }
-        return currentContainers.some((container) => {
-          const sameContainer = container.host_id === alert.host_id &&
-            container.runtime === alert.runtime &&
-            (container.project || '') === (alert.project || '') &&
-            container.container_name === alert.container_name;
-          if (!(sameContainer && !container.alerts?.stale && !container.alerts?.host_stale)) return false;
+        const key = `${alert.host_id}\0${alert.runtime}\0${alert.project || ''}\0${alert.container_name}`;
+        const matched = currentContainersByKey.get(key);
+        if (!matched) return false;
+        return matched.some((container) => {
           const alertInstance = String(alert.details?.instance_id || '').toLowerCase();
           const currentInstance = String(container.container_instance_id || '').toLowerCase();
           if (alert.type === 'prohibited_activity' && alertInstance && currentInstance) {
@@ -404,15 +415,45 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isSearchOpen, selectedContainer]);
 
-  // KPI computations
-  const currentContainers = containers.filter(isCurrentContainerInventoryItem);
-  const staleSnapshots = containers.filter((container) => !isCurrentContainerInventoryItem(container));
-  const onlineHostsCount = new Set([
-    ...currentContainers.map((container) => container.host_id),
-    ...securityStatus.filter((host) => !host.stale).map((host) => host.host_id),
-  ]).size;
+  // KPI computations (memoized so 1s countdown ticks do not re-filter inventory)
+  const currentContainers = useMemo(
+    () => containers.filter(isCurrentContainerInventoryItem),
+    [containers]
+  );
+  const staleSnapshots = useMemo(
+    () => containers.filter((container) => !isCurrentContainerInventoryItem(container)),
+    [containers]
+  );
+  const onlineHostsCount = useMemo(
+    () =>
+      new Set([
+        ...currentContainers.map((container) => container.host_id),
+        ...securityStatus.filter((host) => !host.stale).map((host) => host.host_id),
+      ]).size,
+    [currentContainers, securityStatus]
+  );
   const totalContainersCount = currentContainers.length;
   const activeAlertsCount = activeAlerts.length;
+  const alertCountState: 'unknown' | 'current' | 'stale' = !hasLoadedData
+    ? 'unknown'
+    : dataFetchError
+      ? 'stale'
+      : 'current';
+
+  const handleTogglePause = useCallback(() => setIsPaused((prev) => !prev), []);
+  const handleOpenSearch = useCallback(() => setIsSearchOpen(true), []);
+  const handleCloseSearch = useCallback(() => setIsSearchOpen(false), []);
+  const handleFilterAlerts = useCallback(() => setActiveTab('alerts'), []);
+  const handleBackToDashboard = useCallback(() => handleSelectTab('dashboard'), [handleSelectTab]);
+  const handleCloseDrawer = useCallback(() => setSelectedContainer(null), []);
+  const handleOpenOpsModule = useCallback((subTab: string) => {
+    setOpsTarget({ section: subTab, nonce: Date.now() });
+    setActiveTab('operations');
+  }, []);
+  const handleSelectPaletteHost = useCallback(
+    (hostId: string) => handleHostQuickNavigate('telemetry', hostId),
+    [handleHostQuickNavigate]
+  );
 
   const showAlerts = workspaceFocus === 'all' || workspaceFocus === 'alerts';
   const showTelemetry = workspaceFocus === 'all' || workspaceFocus === 'telemetry';
@@ -426,7 +467,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
         onSelectTab={handleSelectTab}
         serverVersion={serverVersion}
         activeAlertCount={activeAlertsCount}
-        alertCountState={!hasLoadedData ? 'unknown' : dataFetchError ? 'stale' : 'current'}
+        alertCountState={alertCountState}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -438,15 +479,15 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
           onSelectTab={handleSelectTab}
           serverVersion={serverVersion}
           activeAlertCount={activeAlertsCount}
-          alertCountState={!hasLoadedData ? 'unknown' : dataFetchError ? 'stale' : 'current'}
+          alertCountState={alertCountState}
           countdown={countdown}
           totalSeconds={effectivePollInterval}
           isPaused={isPaused}
-          onTogglePause={() => setIsPaused((prev) => !prev)}
+          onTogglePause={handleTogglePause}
           onRefreshNow={fetchAllData}
           isRefreshing={isRefreshing}
           lastRefreshTime={lastRefreshTime}
-          onOpenSearch={() => setIsSearchOpen(true)}
+          onOpenSearch={handleOpenSearch}
         />
 
         {/* Main Body */}
@@ -537,7 +578,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
                   lastRefreshTime={lastRefreshTime}
                   workspaceFocus={workspaceFocus}
                   onWorkspaceFocusChange={setWorkspaceFocus}
-                  onFilterAlerts={() => setActiveTab('alerts')}
+                  onFilterAlerts={handleFilterAlerts}
                   onQuickOps={handleQuickOps}
                   telemetryHostCount={securityStatus.length}
                 />
@@ -548,7 +589,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
                     <SecurityAlertSection
                       alerts={activeAlerts}
                       onRefresh={fetchAllData}
-                      onViewAllHistory={() => setActiveTab('alerts')}
+                      onViewAllHistory={handleFilterAlerts}
                       onToast={addToast}
                       onSelectContainer={openAlertContainer}
                     />
@@ -556,7 +597,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
                 )}
 
                 {showTelemetry && (
-                  <TelemetrySection
+                  <MemoTelemetrySection
                     telemetry={securityStatus}
                     onToast={addToast}
                     onRefresh={fetchAllData}
@@ -583,7 +624,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
             {activeTab === 'alerts' && (
               <AlertHistoryView
                 onToast={addToast}
-                onBackToDashboard={() => handleSelectTab('dashboard')}
+                onBackToDashboard={handleBackToDashboard}
               />
             )}
 
@@ -595,7 +636,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
               <StatsAnalyticsView
                 onSelectContainer={setSelectedContainer}
                 onToast={addToast}
-                onBackToDashboard={() => handleSelectTab('dashboard')}
+                onBackToDashboard={handleBackToDashboard}
               />
             )}
             {(activeTab === 'settings' || activeTab === 'notifications') && <SettingsView onToast={addToast} />}
@@ -610,7 +651,7 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
           <ContainerDrawer
             identity={selectedContainer}
             activeAlerts={activeAlerts}
-            onClose={() => setSelectedContainer(null)}
+            onClose={handleCloseDrawer}
             serverVersion={serverVersion}
             onToast={addToast}
             onRefresh={fetchAllData}
@@ -621,15 +662,12 @@ export const DashboardV2: React.FC<DashboardV2Props> = ({ onQuickOps }) => {
       {/* Command Palette (Ctrl+K) */}
       <CommandPalette
         isOpen={isSearchOpen}
-        onClose={() => setIsSearchOpen(false)}
+        onClose={handleCloseSearch}
         containers={currentContainers}
         onSelectContainer={setSelectedContainer}
         onSelectTab={handleSelectTab}
-        onOpenOpsModule={(subTab) => {
-          setOpsTarget({ section: subTab, nonce: Date.now() });
-          setActiveTab('operations');
-        }}
-        onSelectHost={(hostId) => handleHostQuickNavigate('telemetry', hostId)}
+        onOpenOpsModule={handleOpenOpsModule}
+        onSelectHost={handleSelectPaletteHost}
       />
 
       {/* Toast Feedbacks */}

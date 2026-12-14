@@ -684,6 +684,20 @@ pub fn evaluate_inbound_sni_with_policy(
     let Some(l4) = extract_l4_payload(raw_ip_packet) else {
         return SniDecision::Allow;
     };
+    evaluate_l4_sni_with_policy_lazy(&l4, |_| is_cn_src, allowed_override, block_cn_missing_sni)
+}
+
+/// Evaluate SNI whitelist policy on an already-parsed L4 packet, invoking `is_cn_src`
+/// only when SNI is missing or malformed and `block_cn_missing_sni` is enabled.
+pub fn evaluate_l4_sni_with_policy_lazy<F>(
+    l4: &L4Packet<'_>,
+    mut is_cn_src: F,
+    allowed_override: Option<&[String]>,
+    block_cn_missing_sni: bool,
+) -> SniDecision
+where
+    F: FnMut(IpAddr) -> bool,
+{
     if l4.payload.is_empty() {
         return SniDecision::Allow;
     }
@@ -707,7 +721,7 @@ pub fn evaluate_inbound_sni_with_policy(
             }
         }
         SniParse::MissingSni | SniParse::Malformed => {
-            if is_cn_src && block_cn_missing_sni {
+            if block_cn_missing_sni && is_cn_src(l4.src_ip) {
                 SniDecision::Block {
                     reason: "missing_or_invalid_sni_cn",
                     sni: None,
@@ -942,5 +956,59 @@ mod tests {
             evaluate_inbound_sni(&udp_no_sni, true),
             SniDecision::Block { reason: "missing_or_invalid_sni_cn", sni: None, proto: 17, .. }
         ));
+    }
+
+    #[test]
+    fn test_lazy_cn_lookup_skipped_when_sni_present_or_not_handshake() {
+        let allowed_hs = build_client_hello_hs(Some("crates.io"));
+        let mut allowed_tls = vec![0x16, 0x03, 0x01];
+        allowed_tls.extend_from_slice(&(allowed_hs.len() as u16).to_be_bytes());
+        allowed_tls.extend_from_slice(&allowed_hs);
+        let pkt_ok = build_ipv4_tcp([1, 2, 3, 4], [10, 0, 0, 2], 50000, 443, 0x18, &allowed_tls);
+        let l4_ok = extract_l4_payload(&pkt_ok).unwrap();
+        let mut called = 0usize;
+        let dec = evaluate_l4_sni_with_policy_lazy(
+            &l4_ok,
+            |_| {
+                called += 1;
+                true
+            },
+            None,
+            true,
+        );
+        assert_eq!(dec, SniDecision::Allow);
+        assert_eq!(called, 0);
+
+        let pkt_plain = build_ipv4_tcp([1, 2, 3, 4], [10, 0, 0, 2], 50001, 22, 0x18, b"SSH-2.0");
+        let l4_plain = extract_l4_payload(&pkt_plain).unwrap();
+        let dec_plain = evaluate_l4_sni_with_policy_lazy(
+            &l4_plain,
+            |_| {
+                called += 1;
+                true
+            },
+            None,
+            true,
+        );
+        assert_eq!(dec_plain, SniDecision::Allow);
+        assert_eq!(called, 0);
+
+        let no_sni_hs = build_client_hello_hs(None);
+        let mut no_sni_tls = vec![0x16, 0x03, 0x01];
+        no_sni_tls.extend_from_slice(&(no_sni_hs.len() as u16).to_be_bytes());
+        no_sni_tls.extend_from_slice(&no_sni_hs);
+        let pkt_missing = build_ipv4_tcp([1, 2, 3, 4], [10, 0, 0, 2], 50002, 443, 0x18, &no_sni_tls);
+        let l4_missing = extract_l4_payload(&pkt_missing).unwrap();
+        let dec_missing = evaluate_l4_sni_with_policy_lazy(
+            &l4_missing,
+            |_| {
+                called += 1;
+                true
+            },
+            None,
+            true,
+        );
+        assert!(matches!(dec_missing, SniDecision::Block { .. }));
+        assert_eq!(called, 1);
     }
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock3, LoaderCircle, RefreshCw, ShieldAlert } from 'lucide-react';
 import { ContainerIdentity, ConnectionEvidenceResponse } from '../../api/types';
 import { api } from '../../api/client';
@@ -26,20 +26,39 @@ export const ConnectionEvidenceTimeline: React.FC<{ identity: ContainerIdentity 
   const [data, setData] = useState<ConnectionEvidenceResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const loadSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     setError('');
     try {
-      setData(await api.getConnectionEvidence(identity, 1440));
+      const res = await api.getConnectionEvidence(identity, 1440);
+      if (!isMountedRef.current || reqSeq !== loadSeqRef.current) return;
+      setData(res);
     } catch (err: any) {
+      if (!isMountedRef.current || reqSeq !== loadSeqRef.current) return;
       setError(err?.message || '读取连接证据失败');
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [identity.host_id, identity.runtime, identity.project, identity.container_name]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    setData(null);
+    void load();
+  }, [load]);
 
   const assessments = data?.source_assessment?.assessments || [];
   const timeline = data?.timeline || [];

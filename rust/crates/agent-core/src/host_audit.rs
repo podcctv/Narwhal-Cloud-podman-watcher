@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
@@ -214,6 +215,9 @@ fn count_installed_packages_from(dpkg_status: &Path, apk_db: &Path) -> usize {
 }
 
 fn scan_ssh_log_activity(var_log_root: &Path, offset: &mut u64) -> (&'static str, usize, usize) {
+    const INITIAL_TAIL_BYTES: u64 = 32_768;
+    const MAX_INCREMENTAL_BYTES: u64 = 4 * 1024 * 1024;
+
     let candidate = if var_log_root.join("auth.log").is_file() {
         Some(var_log_root.join("auth.log"))
     } else if var_log_root.join("secure").is_file() {
@@ -232,24 +236,41 @@ fn scan_ssh_log_activity(var_log_root: &Path, offset: &mut u64) -> (&'static str
             0,
         );
     };
-    let Ok(bytes) = fs::read(&path) else {
+    let Ok(mut file) = File::open(&path) else {
         return ("unavailable", 0, 0);
     };
-    let total_len = bytes.len() as u64;
+    let Ok(meta) = file.metadata() else {
+        return ("unavailable", 0, 0);
+    };
+    let total_len = meta.len();
     if *offset == 0 || *offset > total_len {
+        let start = total_len.saturating_sub(INITIAL_TAIL_BYTES);
         *offset = total_len;
-        let tail = if bytes.len() > 32768 {
-            &bytes[bytes.len() - 32768..]
-        } else {
-            &bytes[..]
-        };
-        let text = String::from_utf8_lossy(tail);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return ("unavailable", 0, 0);
+        }
+        let mut buf = Vec::with_capacity((total_len - start).min(INITIAL_TAIL_BYTES) as usize);
+        if file.take(INITIAL_TAIL_BYTES).read_to_end(&mut buf).is_err() {
+            return ("unavailable", 0, 0);
+        }
+        let text = String::from_utf8_lossy(&buf);
         let ssh_lines = text.lines().filter(|l| l.contains("sshd")).count();
         return ("available", ssh_lines, 0);
     }
-    let slice = &bytes[*offset as usize..];
+    let start = (*offset).max(total_len.saturating_sub(MAX_INCREMENTAL_BYTES));
+    let to_read = (total_len - start).min(MAX_INCREMENTAL_BYTES);
     *offset = total_len;
-    let text = String::from_utf8_lossy(slice);
+    if to_read == 0 {
+        return ("available", 0, 0);
+    }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return ("unavailable", 0, 0);
+    }
+    let mut buf = Vec::with_capacity(to_read as usize);
+    if file.take(to_read).read_to_end(&mut buf).is_err() {
+        return ("unavailable", 0, 0);
+    }
+    let text = String::from_utf8_lossy(&buf);
     let mut ssh_lines = 0usize;
     let mut accepted = 0usize;
     for line in text.lines() {
@@ -895,6 +916,40 @@ mod tests {
         );
         assert!(json2.contains("\"baseline_pending\":false"));
         assert!(json2.contains("host_config_changed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scan_ssh_log_activity_bounded_seek() {
+        let dir = std::env::temp_dir().join(format!("narwhal-ssh-seek-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("auth.log");
+
+        // Write > 40 KiB of padding followed by 2 sshd lines in the tail.
+        let mut content = "Nov 16 10:00:00 host kernel: filler line\n".repeat(1200);
+        content.push_str("Nov 16 12:00:00 host sshd[1]: Invalid user test\n");
+        content.push_str("Nov 16 12:00:01 host sshd[2]: Accepted publickey for root\n");
+        fs::write(&log_path, &content).unwrap();
+
+        let mut offset = 0u64;
+        let (st1, lines1, acc1) = scan_ssh_log_activity(&dir, &mut offset);
+        assert_eq!(st1, "available");
+        assert_eq!(lines1, 2);
+        assert_eq!(acc1, 0);
+        assert_eq!(offset, content.len() as u64);
+
+        // Append new Accepted line and confirm incremental seek counts only new lines.
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(f, "Nov 16 12:01:00 host sshd[3]: Accepted password for admin").unwrap();
+        drop(f);
+
+        let (st2, lines2, acc2) = scan_ssh_log_activity(&dir, &mut offset);
+        assert_eq!(st2, "available");
+        assert_eq!(lines2, 1);
+        assert_eq!(acc2, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

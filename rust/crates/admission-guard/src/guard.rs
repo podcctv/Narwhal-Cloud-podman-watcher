@@ -20,7 +20,7 @@ use crate::observe::{
     parse_stat_start_ticks, ContainerDescriptor, ContainerSnapshot,
 };
 use crate::policy::{self, current_unix_ts_i64, Policy};
-use crate::sni::{evaluate_inbound_sni_with_policy, extract_l4_payload, SniDecision};
+use crate::sni::{evaluate_l4_sni_with_policy_lazy, extract_l4_payload, SniDecision};
 use crate::AdmissionError;
 
 pub const DEFAULT_ADMISSION_JOURNAL: &str = "/var/lib/narwhal-monitor/admission.json";
@@ -653,21 +653,20 @@ impl<R: NftRunner, Q: QueueBackend> Guard<R, Q> {
             }
             if inner.sni_enforcement {
                 if let Some(l4) = extract_l4_payload(raw) {
-                    let is_cn_src = inner
-                        .cn_lookup
-                        .as_ref()
-                        .is_some_and(|f| f(l4.src_ip));
+                    let cn_lookup = inner.cn_lookup.as_ref();
+                    let sni_whitelist = inner.sni_whitelist.as_deref();
+                    let block_cn_missing_sni = inner.block_cn_missing_sni;
                     if let SniDecision::Block {
                         reason,
                         sni,
                         proto: vproto,
                         dport: vdport,
                         src_ip,
-                    } = evaluate_inbound_sni_with_policy(
-                        raw,
-                        is_cn_src,
-                        inner.sni_whitelist.as_deref(),
-                        inner.block_cn_missing_sni,
+                    } = evaluate_l4_sni_with_policy_lazy(
+                        &l4,
+                        |ip| cn_lookup.is_some_and(|f| f(ip)),
+                        sni_whitelist,
+                        block_cn_missing_sni,
                     )
                     {
                         let dedup_key = (
@@ -971,9 +970,8 @@ impl<R: NftRunner, Q: QueueBackend> Guard<R, Q> {
                 rec.pid = snapshot.pid;
                 rec.listening_ports = listening_ports.clone();
             }
-            Self::save_locked(inner)?;
-
             if changed {
+                Self::save_locked(inner)?;
                 inner.nft.apply(
                     &table_name,
                     &ips,

@@ -1,4 +1,5 @@
 """Correlate domestic and overseas TCP probes for conservative GFW reachability history."""
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -1973,11 +1974,16 @@ def attach(app, db, verify_signature, signed_response):
             payload = json.loads(raw)
         except ValueError:
             raise HTTPException(400, "invalid JSON") from None
-        conn = db()
-        try:
-            return signed_response(report(conn, payload, int(time.time()), _request_source_network(request)), ts)
-        finally:
-            conn.close()
+        source_network = _request_source_network(request)
+
+        def _apply_report():
+            conn = db()
+            try:
+                return report(conn, payload, int(time.time()), source_network)
+            finally:
+                conn.close()
+
+        return signed_response(await asyncio.to_thread(_apply_report), ts)
 
     @app.post("/api/v1/gfw-probe/failure")
     async def agent_failure(request: Request):
@@ -1990,8 +1996,11 @@ def attach(app, db, verify_signature, signed_response):
             payload = json.loads(raw)
         except ValueError:
             raise HTTPException(400, "invalid JSON") from None
-        conn = db()
-        try:
-            return signed_response(report_failure(conn, payload, int(time.time())), ts)
-        finally:
-            conn.close()
+        def _apply_failure():
+            conn = db()
+            try:
+                return report_failure(conn, payload, int(time.time()))
+            finally:
+                conn.close()
+
+        return signed_response(await asyncio.to_thread(_apply_failure), ts)

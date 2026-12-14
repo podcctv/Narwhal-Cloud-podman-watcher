@@ -45,7 +45,7 @@ const QUICK_OPS_SHORTCUTS: Array<{
   { target: 'alerts', label: '告警历史', icon: History, tone: 'emerald' },
 ];
 
-export const HeroKpiBar: React.FC<HeroKpiBarProps> = ({
+export const HeroKpiBar: React.FC<HeroKpiBarProps> = React.memo(({
   onlineHosts,
   totalContainers,
   activeAlerts,
@@ -301,4 +301,4 @@ export const HeroKpiBar: React.FC<HeroKpiBarProps> = ({
       </div>
     </div>
   );
-};
+});

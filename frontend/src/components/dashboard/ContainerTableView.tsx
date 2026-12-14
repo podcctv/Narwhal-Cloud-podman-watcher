@@ -32,7 +32,7 @@ interface ContainerTableViewProps {
 type SortField = 'name' | 'cpu' | 'mem' | 'rx' | 'tx' | 'conns' | 'risk';
 type SortOrder = 'asc' | 'desc';
 
-export const ContainerTableView: React.FC<ContainerTableViewProps> = ({
+export const ContainerTableView: React.FC<ContainerTableViewProps> = React.memo(({
   containers,
   activeAlerts = [],
   onSelect,
@@ -559,4 +559,4 @@ export const ContainerTableView: React.FC<ContainerTableViewProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -77,7 +77,7 @@ export interface ConsoleSidebarProps {
   alertCountState: 'unknown' | 'current' | 'stale';
 }
 
-export const ConsoleSidebar: React.FC<ConsoleSidebarProps> = ({
+export const ConsoleSidebar: React.FC<ConsoleSidebarProps> = React.memo(({
   activeTab,
   onSelectTab,
   serverVersion,
@@ -172,7 +172,7 @@ export const ConsoleSidebar: React.FC<ConsoleSidebarProps> = ({
       </div>
     </div>
   </aside>
-);
+));
 
 export const ConsoleShell: React.FC<ConsoleShellProps> = (props) => {
   const crumb = TAB_BREADCRUMBS[props.activeTab] || TAB_BREADCRUMBS.dashboard;

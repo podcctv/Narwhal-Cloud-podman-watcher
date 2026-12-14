@@ -1,6 +1,7 @@
 """Security alert lifecycle, evidence extraction, disposition, action queuing, and history service."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import posixpath
@@ -477,20 +478,103 @@ class AlertService:
             "created_at_utc8": self._app.format_utc8(int(row["created_at"])),
         }
 
-    def _security_alert_item(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+    def _preload_alert_item_state(self, conn: sqlite3.Connection, rows: List[sqlite3.Row]) -> Dict[str, Any]:
+        if not rows:
+            return {"actions": {}, "panel_actions": {}, "decisions": {}, "evidence": {}, "recoveries": {}}
         buyer_mod = getattr(self._app, "buyer_notifications", buyer_notifications)
-        recovery = buyer_mod.recovery(conn, row)
+        alert_ids = sorted({int(r["id"]) for r in rows})
+        actions: Dict[int, sqlite3.Row] = {}
+        decisions: Dict[int, sqlite3.Row] = {}
+        evidence: Dict[int, sqlite3.Row] = {}
+        for idx in range(0, len(alert_ids), 400):
+            chunk = alert_ids[idx:idx + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for act in conn.execute(
+                f"SELECT * FROM ("
+                f"  SELECT *, ROW_NUMBER() OVER (PARTITION BY alert_id ORDER BY id DESC) AS rn "
+                f"  FROM security_actions WHERE alert_id IN ({placeholders})"
+                f") WHERE rn=1",
+                chunk,
+            ).fetchall():
+                actions[int(act["alert_id"])] = act
+            for dec in conn.execute(
+                f"SELECT * FROM ("
+                f"  SELECT *, ROW_NUMBER() OVER (PARTITION BY alert_id ORDER BY id DESC) AS rn "
+                f"  FROM security_alert_decisions WHERE alert_id IN ({placeholders})"
+                f") WHERE rn=1",
+                chunk,
+            ).fetchall():
+                decisions[int(dec["alert_id"])] = dec
+            for ev in conn.execute(
+                f"SELECT alert_id, captured_at, evidence_json FROM ("
+                f"  SELECT alert_id, captured_at, evidence_json, "
+                f"         ROW_NUMBER() OVER (PARTITION BY alert_id ORDER BY captured_at DESC, id DESC) AS rn "
+                f"  FROM security_alert_evidence WHERE alert_id IN ({placeholders})"
+                f") WHERE rn=1",
+                chunk,
+            ).fetchall():
+                evidence[int(ev["alert_id"])] = ev
+        panel_actions: Dict[tuple[str, str, str, str], sqlite3.Row] = {}
+        panel_rows = [
+            r for r in rows
+            if int(r["id"]) not in actions and r["alert_type"] == "unauthorized_panel_pairing"
+        ]
+        if panel_rows:
+            panel_hosts = sorted({str(r["host_id"]) for r in panel_rows})
+            for idx in range(0, len(panel_hosts), 400):
+                chunk = panel_hosts[idx:idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for act in conn.execute(
+                    f"SELECT * FROM ("
+                    f"  SELECT *, ROW_NUMBER() OVER (PARTITION BY host_id, runtime, project, container_name ORDER BY id DESC) AS rn "
+                    f"  FROM security_actions "
+                    f"  WHERE host_id IN ({placeholders}) AND action_type IN ('remediate_panel_pairing','allow_panel_domains')"
+                    f") WHERE rn=1",
+                    chunk,
+                ).fetchall():
+                    panel_actions[(act["host_id"], act["runtime"], act["project"], act["container_name"])] = act
+        recoveries_fn = getattr(buyer_mod, "recoveries", None)
+        recoveries = recoveries_fn(conn, rows) if callable(recoveries_fn) else {}
+        return {
+            "actions": actions,
+            "panel_actions": panel_actions,
+            "decisions": decisions,
+            "evidence": evidence,
+            "recoveries": recoveries,
+        }
+
+    def _security_alert_item(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        preloaded: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        buyer_mod = getattr(self._app, "buyer_notifications", buyer_notifications)
+        aid = int(row["id"])
+        if preloaded is not None and aid in preloaded.get("recoveries", {}):
+            recovery = dict(preloaded["recoveries"][aid])
+        else:
+            recovery = buyer_mod.recovery(conn, row)
         for field in ("recovered_at", "closed_at"):
             recovery[field + "_utc8"] = self._app.format_utc8(recovery[field]) if recovery[field] else None
-        latest_action = self._app._latest_action_for_alert(conn, row)
-        latest_decision = conn.execute(
-            "SELECT * FROM security_alert_decisions WHERE alert_id=? ORDER BY id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        evidence_row = conn.execute(
-            "SELECT captured_at,evidence_json FROM security_alert_evidence WHERE alert_id=? ORDER BY captured_at DESC,id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
+        if preloaded is not None:
+            latest_action = preloaded["actions"].get(aid)
+            if latest_action is None and row["alert_type"] == "unauthorized_panel_pairing":
+                latest_action = preloaded["panel_actions"].get(
+                    (row["host_id"], row["runtime"], row["project"], row["container_name"])
+                )
+            latest_decision = preloaded["decisions"].get(aid)
+            evidence_row = preloaded["evidence"].get(aid)
+        else:
+            latest_action = self._app._latest_action_for_alert(conn, row)
+            latest_decision = conn.execute(
+                "SELECT * FROM security_alert_decisions WHERE alert_id=? ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            evidence_row = conn.execute(
+                "SELECT captured_at,evidence_json FROM security_alert_evidence WHERE alert_id=? ORDER BY captured_at DESC,id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
         deep_evidence = None
         if evidence_row is not None:
             deep_evidence = self._app._alert_details(evidence_row["evidence_json"])
@@ -979,79 +1063,84 @@ class AlertService:
         if not action_type:
             raise HTTPException(status_code=400, detail="action must be remediate or allow")
 
+        requested_by = str(
+            getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
+        )[:100]
         inv_mod = getattr(self._app, "investigation", investigation)
-        conn = self._app.db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
-            if alert is None:
-                raise HTTPException(status_code=404, detail="alert not found")
-            if alert["status"] != "active":
-                raise HTTPException(status_code=409, detail="alert is no longer active")
-            if alert["alert_type"] != "unauthorized_panel_pairing":
-                raise HTTPException(status_code=400, detail="this action only supports panel-pairing alerts")
-            if alert["runtime"] not in ("podman", "incus", "runman"):
-                raise HTTPException(status_code=400, detail="Docker and unknown runtimes are notice-only")
-            if not alert["container_name"]:
-                raise HTTPException(status_code=400, detail="alert has no container target")
 
-            details = self._app._alert_action_evidence(alert)
-            unapproved_domains = [
-                str(item).strip().lower().rstrip(".")
-                for item in details.get("unapproved_domains", [])
-                if isinstance(item, str) and item.strip()
-            ]
-            process_patterns = [
-                str(item).strip().lower()
-                for item in details.get("process_patterns", [])
-                if isinstance(item, str) and item.strip()
-            ]
-            config_files = [
-                str(item).strip()
-                for item in details.get("config_files", [])
-                if isinstance(item, str) and item.strip()
-            ]
-            process_pids = details.get("process_pids") or []
-            if action_type == "allow_panel_domains":
-                if not unapproved_domains:
-                    raise HTTPException(status_code=400, detail="alert has no exact domains to allow")
-                params: Dict[str, Any] = {"domains": sorted(set(unapproved_domains))}
-            else:
-                if not process_patterns and not config_files:
-                    raise HTTPException(status_code=400, detail="alert has no safe remediation evidence")
-                params = {
-                    "domains": sorted(set(unapproved_domains)),
-                    "process_patterns": sorted(set(process_patterns)),
-                    "process_pids": process_pids,
-                    "config_files": sorted(set(config_files)),
-                }
-                if alert["runtime"] == "runman":
-                    identity_ok, instance_id = self._app._runman_alert_generation_current(conn, alert, details)
-                    if not identity_ok:
-                        raise HTTPException(status_code=409, detail=instance_id)
-                    process_targets = details.get("process_targets") or []
-                    file_targets = details.get("file_targets") or []
-                    if not process_targets and not file_targets:
-                        raise HTTPException(
-                            status_code=409, detail="Runman alert has no generation-bound process or file targets"
+        def _queue_sync() -> tuple[Dict[str, Any], bool, str]:
+            conn = self._app.db()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
+                if alert is None:
+                    raise HTTPException(status_code=404, detail="alert not found")
+                if alert["status"] != "active":
+                    raise HTTPException(status_code=409, detail="alert is no longer active")
+                if alert["alert_type"] != "unauthorized_panel_pairing":
+                    raise HTTPException(status_code=400, detail="this action only supports panel-pairing alerts")
+                if alert["runtime"] not in ("podman", "incus", "runman"):
+                    raise HTTPException(status_code=400, detail="Docker and unknown runtimes are notice-only")
+                if not alert["container_name"]:
+                    raise HTTPException(status_code=400, detail="alert has no container target")
+
+                details = self._app._alert_action_evidence(alert)
+                unapproved_domains = [
+                    str(item).strip().lower().rstrip(".")
+                    for item in details.get("unapproved_domains", [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                process_patterns = [
+                    str(item).strip().lower()
+                    for item in details.get("process_patterns", [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                config_files = [
+                    str(item).strip()
+                    for item in details.get("config_files", [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                process_pids = details.get("process_pids") or []
+                if action_type == "allow_panel_domains":
+                    if not unapproved_domains:
+                        raise HTTPException(status_code=400, detail="alert has no exact domains to allow")
+                    params: Dict[str, Any] = {"domains": sorted(set(unapproved_domains))}
+                else:
+                    if not process_patterns and not config_files:
+                        raise HTTPException(status_code=400, detail="alert has no safe remediation evidence")
+                    params = {
+                        "domains": sorted(set(unapproved_domains)),
+                        "process_patterns": sorted(set(process_patterns)),
+                        "process_pids": process_pids,
+                        "config_files": sorted(set(config_files)),
+                    }
+                    if alert["runtime"] == "runman":
+                        identity_ok, instance_id = self._app._runman_alert_generation_current(conn, alert, details)
+                        if not identity_ok:
+                            raise HTTPException(status_code=409, detail=instance_id)
+                        process_targets = details.get("process_targets") or []
+                        file_targets = details.get("file_targets") or []
+                        if not process_targets and not file_targets:
+                            raise HTTPException(
+                                status_code=409, detail="Runman alert has no generation-bound process or file targets"
+                            )
+                        params.update(
+                            {"instance_id": instance_id, "process_targets": process_targets, "file_targets": file_targets}
                         )
-                    params.update(
-                        {"instance_id": instance_id, "process_targets": process_targets, "file_targets": file_targets}
-                    )
 
-            requested_by = str(
-                getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
-            )[:100]
-            row, queued = self._app._queue_security_action_row(conn, alert, action_type, params, requested_by)
-            inv_mod.sync_states(conn, alert["host_id"], int(time.time()), alert_id=alert["id"])
-            host_id = str(alert["host_id"])
-            conn.commit()
-        finally:
-            conn.close()
+                row, queued = self._app._queue_security_action_row(conn, alert, action_type, params, requested_by)
+                inv_mod.sync_states(conn, alert["host_id"], int(time.time()), alert_id=alert["id"])
+                host_id = str(alert["host_id"])
+                conn.commit()
+                return self._app._action_item(row), queued, host_id
+            finally:
+                conn.close()
+
+        action_item, queued, host_id = await asyncio.to_thread(_queue_sync)
         self._app.publish_live_event("alert", host_id)
         return JSONResponse(
             status_code=202 if queued else 200,
-            content={"ok": True, "queued": queued, "action": self._app._action_item(row)},
+            content={"ok": True, "queued": queued, "action": action_item},
         )
 
     async def set_security_alert_disposition(self, alert_id: int, request: Request) -> JSONResponse:
@@ -1072,390 +1161,400 @@ class AlertService:
         ):
             raise HTTPException(status_code=400, detail="unsupported alert disposition")
 
+        dashboard_role = getattr(request.state, "dashboard_role", "admin")
+        requested_by = str(
+            getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
+        )[:100]
         inv_mod = getattr(self._app, "investigation", investigation)
         stale_seconds = self._app.STALE_SECONDS
-        conn = self._app.db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
-            if alert is None:
-                raise HTTPException(status_code=404, detail="alert not found")
-            if alert["alert_type"] == "prohibited_activity" and decision != "reopen":
-                raise HTTPException(
-                    status_code=409,
-                    detail="隔离事件必须由管理员复核后，通过解除隔离入口处理；不能用忽略、静默或标记恢复替代。",
-                )
-            if alert["status"] != "active" and decision not in (
-                "deny", "reopen", "allow_silent", "resolve", "release_udp_throttle",
-                "apply_udp_throttle", "release_container_connlimit", "freeze_container", "unfreeze_container",
-            ):
-                raise HTTPException(status_code=409, detail="alert is no longer active")
 
-            requested_by = str(
-                getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
-            )[:100]
-            now = int(time.time())
-            action = None
-            queued = False
-            if decision == "stop_reviewed_socks":
-                if alert["runtime"] == "runman" and getattr(request.state, "dashboard_role", "admin") != "admin":
-                    raise HTTPException(status_code=403, detail="Runman 人工停止操作仅限管理员")
-                details = json.loads(alert["details_json"])
-                reviews = details.get("password_review", [])
-                observed = details.get("review_observed_at", 0)
-                token = details.get("review_token", "")
-                runman_generation = ""
-                runman_identity_ok = True
-                if alert["runtime"] == "runman":
-                    runman_generation = str(details.get("instance_id") or "").lower()
-                    latest = conn.execute(
-                        "SELECT ts,payload_json FROM reports WHERE host_id=? AND runtime='runman' AND project='default' AND container_name=? ORDER BY ts DESC,id DESC LIMIT 1",
-                        (alert["host_id"], alert["container_name"]),
-                    ).fetchone()
-                    try:
-                        latest_payload = json.loads(latest["payload_json"] or "{}") if latest is not None else {}
-                    except (TypeError, ValueError):
-                        latest_payload = {}
-                    stable_id = (
-                        str(latest_payload.get("stable_id") or latest_payload.get("id") or "").lower()
-                        if isinstance(latest_payload, dict)
-                        else ""
+        def _apply_disposition_sync() -> tuple[Optional[Dict[str, Any]], bool, str]:
+            conn = self._app.db()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
+                if alert is None:
+                    raise HTTPException(status_code=404, detail="alert not found")
+                if alert["alert_type"] == "prohibited_activity" and decision != "reopen":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="隔离事件必须由管理员复核后，通过解除隔离入口处理；不能用忽略、静默或标记恢复替代。",
                     )
-                    latest_generation = (
-                        str(latest_payload.get("instance_id") or "").lower()
-                        if isinstance(latest_payload, dict)
-                        else ""
-                    )
-                    report_at = int(latest["ts"] or 0) if latest is not None else 0
-                    runman_identity_ok = (
-                        alert["project"] == "default"
-                        and bool(
-                            re.fullmatch(
-                                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                                alert["container_name"].lower(),
-                            )
-                        )
-                        and bool(
-                            re.fullmatch(
-                                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-                                runman_generation,
-                            )
-                        )
-                        and stable_id == alert["container_name"].lower()
-                        and latest_generation == runman_generation
-                        and report_at > 0
-                        and report_at <= now + 30
-                        and 0 <= now - report_at <= stale_seconds
-                    )
-                if (
-                    alert["alert_type"] != "socks_password_review"
-                    or alert["status"] != "active"
-                    or alert["runtime"] not in {"incus", "podman", "runman"}
-                    or not isinstance(observed, (int, float))
-                    or not 0 <= now - observed <= 900
-                    or not 0 <= now - alert["last_seen"] <= 900
-                    or not isinstance(reviews, list)
-                    or not reviews
-                    or not all(isinstance(r, dict) and r.get("action_safe") is True for r in reviews)
-                    or not re.fullmatch(r"[0-9a-f]{64}", str(token))
-                    or payload.get("review_token") != token
-                    or not runman_identity_ok
+                if alert["status"] != "active" and decision not in (
+                    "deny", "reopen", "allow_silent", "resolve", "release_udp_throttle",
+                    "apply_udp_throttle", "release_container_connlimit", "freeze_container", "unfreeze_container",
                 ):
-                    raise HTTPException(
-                        status_code=409, detail="证据过期、目标不明确或包含混合业务；请刷新后重新审核，未停止服务"
+                    raise HTTPException(status_code=409, detail="alert is no longer active")
+
+                now = int(time.time())
+                action = None
+                queued = False
+                if decision == "stop_reviewed_socks":
+                    if alert["runtime"] == "runman" and dashboard_role != "admin":
+                        raise HTTPException(status_code=403, detail="Runman 人工停止操作仅限管理员")
+                    details = json.loads(alert["details_json"])
+                    reviews = details.get("password_review", [])
+                    observed = details.get("review_observed_at", 0)
+                    token = details.get("review_token", "")
+                    runman_generation = ""
+                    runman_identity_ok = True
+                    if alert["runtime"] == "runman":
+                        runman_generation = str(details.get("instance_id") or "").lower()
+                        latest = conn.execute(
+                            "SELECT ts,payload_json FROM reports WHERE host_id=? AND runtime='runman' AND project='default' AND container_name=? ORDER BY ts DESC,id DESC LIMIT 1",
+                            (alert["host_id"], alert["container_name"]),
+                        ).fetchone()
+                        try:
+                            latest_payload = json.loads(latest["payload_json"] or "{}") if latest is not None else {}
+                        except (TypeError, ValueError):
+                            latest_payload = {}
+                        stable_id = (
+                            str(latest_payload.get("stable_id") or latest_payload.get("id") or "").lower()
+                            if isinstance(latest_payload, dict)
+                            else ""
+                        )
+                        latest_generation = (
+                            str(latest_payload.get("instance_id") or "").lower()
+                            if isinstance(latest_payload, dict)
+                            else ""
+                        )
+                        report_at = int(latest["ts"] or 0) if latest is not None else 0
+                        runman_identity_ok = (
+                            alert["project"] == "default"
+                            and bool(
+                                re.fullmatch(
+                                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                                    alert["container_name"].lower(),
+                                )
+                            )
+                            and bool(
+                                re.fullmatch(
+                                    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                    runman_generation,
+                                )
+                            )
+                            and stable_id == alert["container_name"].lower()
+                            and latest_generation == runman_generation
+                            and report_at > 0
+                            and report_at <= now + 30
+                            and 0 <= now - report_at <= stale_seconds
+                        )
+                    if (
+                        alert["alert_type"] != "socks_password_review"
+                        or alert["status"] != "active"
+                        or alert["runtime"] not in {"incus", "podman", "runman"}
+                        or not isinstance(observed, (int, float))
+                        or not 0 <= now - observed <= 900
+                        or not 0 <= now - alert["last_seen"] <= 900
+                        or not isinstance(reviews, list)
+                        or not reviews
+                        or not all(isinstance(r, dict) and r.get("action_safe") is True for r in reviews)
+                        or not re.fullmatch(r"[0-9a-f]{64}", str(token))
+                        or payload.get("review_token") != token
+                        or not runman_identity_ok
+                    ):
+                        raise HTTPException(
+                            status_code=409, detail="证据过期、目标不明确或包含混合业务；请刷新后重新审核，未停止服务"
+                        )
+                    reviewed_params = {"manual_review": True, "review_token": token, "review_observed_at": observed}
+                    if alert["runtime"] == "runman":
+                        reviewed_params["instance_id"] = runman_generation
+                    action, queued = self._app._queue_security_action_row(
+                        conn, alert, "stop_reviewed_socks", reviewed_params, requested_by
                     )
-                reviewed_params = {"manual_review": True, "review_token": token, "review_observed_at": observed}
-                if alert["runtime"] == "runman":
-                    reviewed_params["instance_id"] = runman_generation
-                action, queued = self._app._queue_security_action_row(
-                    conn, alert, "stop_reviewed_socks", reviewed_params, requested_by
-                )
-            elif decision == "deny":
-                if alert["alert_type"] not in self._app._ACTIONABLE_ALERT_TYPES:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="deny supports panel-pairing, confirmed no-auth SOCKS, and exact XMRig alerts",
-                    )
-                if alert["runtime"] not in ("podman", "incus", "runman"):
-                    raise HTTPException(status_code=400, detail="Docker is notice-only and cannot be denied")
-                if not alert["container_name"]:
-                    raise HTTPException(status_code=400, detail="alert has no container target")
-                conn.execute("DELETE FROM security_alert_policies WHERE fingerprint=?", (alert["fingerprint"],))
-                conn.execute("UPDATE security_alerts SET status='active' WHERE id=?", (alert_id,))
-                details = self._app._alert_action_evidence(alert)
-                runman_instance_id = ""
-                if alert["runtime"] == "runman":
-                    if alert["alert_type"] not in ("unauthorized_panel_pairing", "malicious_process"):
+                elif decision == "deny":
+                    if alert["alert_type"] not in self._app._ACTIONABLE_ALERT_TYPES:
                         raise HTTPException(
                             status_code=400,
-                            detail="Runman deny supports only generation-bound panel or XMRig remediation",
+                            detail="deny supports panel-pairing, confirmed no-auth SOCKS, and exact XMRig alerts",
                         )
-                    identity_ok, runman_instance_id = self._app._runman_alert_generation_current(conn, alert, details, now)
-                    if not identity_ok:
-                        raise HTTPException(status_code=409, detail=runman_instance_id)
-                if alert["alert_type"] == "socks_weak_auth":
-                    if details.get("socks_auth_mode") not in ("no_auth", "weak_password"):
-                        raise HTTPException(status_code=400, detail="仅可处置已确认空密码或弱密码的 SOCKS 服务")
-                    process_names = details.get("socks_processes") or []
-                    if not process_names:
-                        raise HTTPException(status_code=400, detail="alert has no safe SOCKS process evidence")
-                    params = {
-                        "auth_mode": details["socks_auth_mode"],
-                        "process_names": process_names,
-                        "process_pids": details.get("socks_process_pids") or [],
-                        "config_files": details.get("socks_config_files") or [],
-                    }
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "enforce_socks_auth", params, requested_by
-                    )
-                elif alert["alert_type"] == "unauthorized_panel_pairing":
-                    process_patterns = details.get("process_patterns") or []
-                    process_pids = details.get("process_pids") or []
-                    config_files = details.get("config_files") or []
-                    if not process_patterns and not config_files:
-                        raise HTTPException(status_code=400, detail="alert has no safe remediation evidence")
-                    params = {
-                        "domains": details.get("unapproved_domains") or [],
-                        "process_patterns": process_patterns,
-                        "process_pids": process_pids,
-                        "config_files": config_files,
-                    }
+                    if alert["runtime"] not in ("podman", "incus", "runman"):
+                        raise HTTPException(status_code=400, detail="Docker is notice-only and cannot be denied")
+                    if not alert["container_name"]:
+                        raise HTTPException(status_code=400, detail="alert has no container target")
+                    conn.execute("DELETE FROM security_alert_policies WHERE fingerprint=?", (alert["fingerprint"],))
+                    conn.execute("UPDATE security_alerts SET status='active' WHERE id=?", (alert_id,))
+                    details = self._app._alert_action_evidence(alert)
+                    runman_instance_id = ""
                     if alert["runtime"] == "runman":
-                        process_targets = details.get("process_targets") or []
-                        file_targets = details.get("file_targets") or []
-                        if not process_targets and not file_targets:
+                        if alert["alert_type"] not in ("unauthorized_panel_pairing", "malicious_process"):
                             raise HTTPException(
-                                status_code=409, detail="Runman alert has no generation-bound process or file targets"
+                                status_code=400,
+                                detail="Runman deny supports only generation-bound panel or XMRig remediation",
                             )
-                        params.update(
-                            {
-                                "instance_id": runman_instance_id,
-                                "process_targets": process_targets,
-                                "file_targets": file_targets,
-                            }
+                        identity_ok, runman_instance_id = self._app._runman_alert_generation_current(conn, alert, details, now)
+                        if not identity_ok:
+                            raise HTTPException(status_code=409, detail=runman_instance_id)
+                    if alert["alert_type"] == "socks_weak_auth":
+                        if details.get("socks_auth_mode") not in ("no_auth", "weak_password"):
+                            raise HTTPException(status_code=400, detail="仅可处置已确认空密码或弱密码的 SOCKS 服务")
+                        process_names = details.get("socks_processes") or []
+                        if not process_names:
+                            raise HTTPException(status_code=400, detail="alert has no safe SOCKS process evidence")
+                        params = {
+                            "auth_mode": details["socks_auth_mode"],
+                            "process_names": process_names,
+                            "process_pids": details.get("socks_process_pids") or [],
+                            "config_files": details.get("socks_config_files") or [],
+                        }
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "enforce_socks_auth", params, requested_by
                         )
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "remediate_panel_pairing", params, requested_by
+                    elif alert["alert_type"] == "unauthorized_panel_pairing":
+                        process_patterns = details.get("process_patterns") or []
+                        process_pids = details.get("process_pids") or []
+                        config_files = details.get("config_files") or []
+                        if not process_patterns and not config_files:
+                            raise HTTPException(status_code=400, detail="alert has no safe remediation evidence")
+                        params = {
+                            "domains": details.get("unapproved_domains") or [],
+                            "process_patterns": process_patterns,
+                            "process_pids": process_pids,
+                            "config_files": config_files,
+                        }
+                        if alert["runtime"] == "runman":
+                            process_targets = details.get("process_targets") or []
+                            file_targets = details.get("file_targets") or []
+                            if not process_targets and not file_targets:
+                                raise HTTPException(
+                                    status_code=409, detail="Runman alert has no generation-bound process or file targets"
+                                )
+                            params.update(
+                                {
+                                    "instance_id": runman_instance_id,
+                                    "process_targets": process_targets,
+                                    "file_targets": file_targets,
+                                }
+                            )
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "remediate_panel_pairing", params, requested_by
+                        )
+                    else:
+                        malicious_processes = details.get("malicious_processes") or []
+                        exact_xmrig = [
+                            item
+                            for item in malicious_processes
+                            if isinstance(item, dict) and item.get("process") == "xmrig"
+                        ]
+                        if not exact_xmrig:
+                            raise HTTPException(status_code=400, detail="alert has no exact XMRig process evidence")
+                        process_pids = []
+                        for item in exact_xmrig:
+                            try:
+                                process_pid = int(item.get("pid") or 0)
+                            except (TypeError, ValueError):
+                                continue
+                            if 1 < process_pid <= 4194304:
+                                process_pids.append(process_pid)
+                        process_targets = [
+                            item
+                            for item in (details.get("process_targets") or [])
+                            if item.get("process") == "xmrig"
+                            and item.get("pattern") == "xmrig"
+                            and any(
+                                malware.get("pid") == item.get("pid")
+                                and malware.get("start_ticks") == item.get("start_ticks")
+                                for malware in exact_xmrig
+                            )
+                        ]
+                        if alert["runtime"] == "runman" and not process_targets:
+                            raise HTTPException(status_code=409, detail="Runman XMRig alert lacks exact process-start evidence")
+                        params = {"process_names": ["xmrig"], "process_pids": sorted(set(process_pids))}
+                        if alert["runtime"] == "runman":
+                            params.update(
+                                {
+                                    "instance_id": runman_instance_id,
+                                    "process_targets": process_targets,
+                                    "file_targets": details.get("file_targets") or [],
+                                }
+                            )
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "remediate_malicious_process", params, requested_by
+                        )
+                elif decision == "allow_silent":
+                    conn.execute(
+                        """
+                        INSERT INTO security_alert_policies(
+                            fingerprint, mode, requested_by, created_at, updated_at
+                        ) VALUES(?,'allow_silent',?,?,?)
+                        ON CONFLICT(fingerprint) DO UPDATE SET
+                            mode='allow_silent', requested_by=excluded.requested_by,
+                            updated_at=excluded.updated_at
+                        """,
+                        (alert["fingerprint"], requested_by, now, now),
                     )
-                else:
-                    malicious_processes = details.get("malicious_processes") or []
-                    exact_xmrig = [
-                        item
-                        for item in malicious_processes
-                        if isinstance(item, dict) and item.get("process") == "xmrig"
-                    ]
-                    if not exact_xmrig:
-                        raise HTTPException(status_code=400, detail="alert has no exact XMRig process evidence")
-                    process_pids = []
-                    for item in exact_xmrig:
+                    conn.execute("UPDATE security_alerts SET status='suppressed' WHERE id=?", (alert_id,))
+                    if alert["alert_type"] == "unauthorized_panel_pairing" and alert["runtime"] in (
+                        "podman",
+                        "incus",
+                        "runman",
+                    ):
+                        details = self._app._alert_action_evidence(alert)
+                        domains = details.get("unapproved_domains") or []
+                        if domains:
+                            action, queued = self._app._queue_security_action_row(
+                                conn, alert, "allow_panel_domains", {"domains": domains}, requested_by
+                            )
+                    elif alert["alert_type"] == "socks_weak_auth" and alert["runtime"] in ("podman", "incus"):
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "release_socks_auth", {}, requested_by
+                        )
+                elif decision == "dismiss_once":
+                    conn.execute("UPDATE security_alerts SET status='dismissed' WHERE id=?", (alert_id,))
+                elif decision == "resolve":
+                    conn.execute("UPDATE security_alerts SET status='resolved' WHERE id=?", (alert_id,))
+                elif decision == "release_udp_throttle":
+                    conn.execute("UPDATE security_alerts SET status='resolved' WHERE id=?", (alert_id,))
+                    action, queued = self._app._queue_security_action_row(
+                        conn, alert, "release_udp_throttle", {}, requested_by
+                    )
+                elif decision == "apply_udp_throttle":
+                    action, queued = self._app._queue_security_action_row(
+                        conn, alert, "apply_udp_throttle", {"rate_mbps": 10, "duration": 3600}, requested_by
+                    )
+                elif decision in ("freeze_container", "unfreeze_container"):
+                    if alert["runtime"] not in ("podman", "incus", "runman") or not alert["container_name"]:
+                        raise HTTPException(status_code=400, detail="当前运行时或目标实例不支持封禁/冻结操作")
+                    details = self._app._alert_action_evidence(alert)
+                    freeze_params: Dict[str, Any] = {}
+                    if details.get("instance_id"):
+                        freeze_params["instance_id"] = str(details.get("instance_id"))
+                    if details.get("pid") and str(details.get("pid")).isdigit():
+                        freeze_params["pid"] = int(details["pid"])
+                    if decision == "freeze_container":
+                        conn.execute("UPDATE security_alerts SET status='remediated' WHERE id=?", (alert_id,))
+                    action, queued = self._app._queue_security_action_row(
+                        conn, alert, decision, freeze_params, requested_by
+                    )
+                elif decision in ("apply_container_connlimit", "release_container_connlimit"):
+                    if dashboard_role != "admin":
+                        raise HTTPException(status_code=403, detail="只有管理员可以修改容器连接限制")
+                    if (
+                        alert["alert_type"] != "container_connection_count"
+                        or alert["runtime"] not in {"incus", "runman"}
+                        or alert["project"] != "default"
+                        or not alert["container_name"]
+                    ):
+                        raise HTTPException(
+                            status_code=400, detail="临时 TCP 限额仅适用于 default 项目内已接入的 Incus/Runman 连接数告警"
+                        )
+                    if decision == "apply_container_connlimit":
+                        raw_limit = payload.get("max_connections", 500)
+                        raw_duration = payload.get("duration_seconds", 1800)
+                        if type(raw_limit) is not int or not 100 <= raw_limit <= 10000:
+                            raise HTTPException(status_code=400, detail="TCP 连接限额必须在 100–10000 之间")
+                        if type(raw_duration) is not int or not 300 <= raw_duration <= 3600:
+                            raise HTTPException(status_code=400, detail="限额有效期必须在 300–3600 秒之间")
+                        node_id, instance_id, evidence = self._app._fresh_connlimit_identity(
+                            conn, alert, now, raw_limit
+                        )
+                        active = conn.execute(
+                            "SELECT params_json,status FROM security_actions WHERE host_id=? AND runtime=? AND project='default' AND container_name=? AND action_type='apply_container_connlimit' AND status='succeeded' ORDER BY id DESC LIMIT 1",
+                            (alert["host_id"], alert["runtime"], alert["container_name"]),
+                        ).fetchone()
+                        if active is not None:
+                            try:
+                                active_params = json.loads(active["params_json"] or "{}")
+                            except (TypeError, ValueError):
+                                active_params = {}
+                            if not isinstance(active_params, dict) or not active_params.get("instance_id"):
+                                raise HTTPException(
+                                    status_code=409, detail="已有连接限制记录无法核实；为避免重复应用，请等待其自动过期"
+                                )
+                            active_lease = active_params.get("lease_expires_at")
+                            if active_params.get("instance_id") == instance_id and type(active_lease) is not int:
+                                raise HTTPException(status_code=409, detail="已有连接限制的过期时间无法核实；请等待节点自动清理")
+                            if active_params.get("instance_id") == instance_id and active_lease > now:
+                                raise HTTPException(
+                                    status_code=409, detail="该实例已有未过期的连接限制；请先解除或等待自动过期"
+                                )
+                        params = {
+                            **evidence,
+                            "expected_node_id": node_id,
+                            "instance_id": instance_id,
+                            "policy_id": secrets.token_hex(16),
+                            "max_connections": raw_limit,
+                            "lease_expires_at": now + raw_duration,
+                            "reason": "admin_requested_connection_limit",
+                        }
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "apply_container_connlimit", params, requested_by
+                        )
+                    else:
+                        latest = conn.execute(
+                            "SELECT * FROM security_actions WHERE alert_id=? AND action_type IN ('apply_container_connlimit','release_container_connlimit') ORDER BY id DESC LIMIT 1",
+                            (alert_id,),
+                        ).fetchone()
+                        if latest is None or latest["action_type"] != "apply_container_connlimit" or latest["status"] != "succeeded":
+                            raise HTTPException(status_code=409, detail="没有可解除的已生效 TCP 限额")
                         try:
-                            process_pid = int(item.get("pid") or 0)
+                            applied = json.loads(latest["params_json"] or "{}")
                         except (TypeError, ValueError):
-                            continue
-                        if 1 < process_pid <= 4194304:
-                            process_pids.append(process_pid)
-                    process_targets = [
-                        item
-                        for item in (details.get("process_targets") or [])
-                        if item.get("process") == "xmrig"
-                        and item.get("pattern") == "xmrig"
-                        and any(
-                            malware.get("pid") == item.get("pid")
-                            and malware.get("start_ticks") == item.get("start_ticks")
-                            for malware in exact_xmrig
+                            applied = {}
+                        applied_lease = applied.get("lease_expires_at") if isinstance(applied, dict) else None
+                        if type(applied_lease) is not int or applied_lease <= now:
+                            raise HTTPException(status_code=409, detail="该 TCP 限额已自动过期")
+                        host = conn.execute("SELECT node_id,last_seen FROM hosts WHERE host_id=?", (alert["host_id"],)).fetchone()
+                        if host is None or not host["node_id"] or now - int(host["last_seen"] or 0) > stale_seconds:
+                            raise HTTPException(status_code=409, detail="节点离线或身份不可校验；现有限额仍会由节点自动过期")
+                        params = {
+                            "expected_node_id": str(host["node_id"]),
+                            "instance_id": str(applied.get("instance_id") or ""),
+                            "policy_id": str(applied.get("policy_id") or ""),
+                            "action_expires_at": now + 300,
+                            "lease_expires_at": applied_lease,
+                        }
+                        if not re.fullmatch(r"[0-9a-f]{32}", params["policy_id"]) or not params["instance_id"]:
+                            raise HTTPException(status_code=409, detail="已生效限额缺少安全撤销标识；等待自动过期")
+                        action, queued = self._app._queue_security_action_row(
+                            conn, alert, "release_container_connlimit", params, requested_by
                         )
-                    ]
-                    if alert["runtime"] == "runman" and not process_targets:
-                        raise HTTPException(status_code=409, detail="Runman XMRig alert lacks exact process-start evidence")
-                    params = {"process_names": ["xmrig"], "process_pids": sorted(set(process_pids))}
-                    if alert["runtime"] == "runman":
-                        params.update(
-                            {
-                                "instance_id": runman_instance_id,
-                                "process_targets": process_targets,
-                                "file_targets": details.get("file_targets") or [],
-                            }
-                        )
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "remediate_malicious_process", params, requested_by
-                    )
-            elif decision == "allow_silent":
+                else:
+                    conn.execute("DELETE FROM security_alert_policies WHERE fingerprint=?", (alert["fingerprint"],))
+                    conn.execute("UPDATE security_alerts SET status='active' WHERE id=?", (alert_id,))
+                    if alert["alert_type"] == "unauthorized_panel_pairing" and alert["runtime"] in (
+                        "podman",
+                        "incus",
+                        "runman",
+                    ):
+                        domains = self._app._alert_action_evidence(alert).get("unapproved_domains") or []
+                        if domains:
+                            action, queued = self._app._queue_security_action_row(
+                                conn, alert, "disallow_panel_domains", {"domains": domains}, requested_by
+                            )
+
                 conn.execute(
                     """
-                    INSERT INTO security_alert_policies(
-                        fingerprint, mode, requested_by, created_at, updated_at
-                    ) VALUES(?,'allow_silent',?,?,?)
-                    ON CONFLICT(fingerprint) DO UPDATE SET
-                        mode='allow_silent', requested_by=excluded.requested_by,
-                        updated_at=excluded.updated_at
+                    INSERT INTO security_alert_decisions(
+                        alert_id, fingerprint, decision, requested_by, created_at
+                    ) VALUES(?,?,?,?,?)
                     """,
-                    (alert["fingerprint"], requested_by, now, now),
+                    (alert_id, alert["fingerprint"], decision, requested_by, now),
                 )
-                conn.execute("UPDATE security_alerts SET status='suppressed' WHERE id=?", (alert_id,))
-                if alert["alert_type"] == "unauthorized_panel_pairing" and alert["runtime"] in (
-                    "podman",
-                    "incus",
-                    "runman",
-                ):
-                    details = self._app._alert_action_evidence(alert)
-                    domains = details.get("unapproved_domains") or []
-                    if domains:
-                        action, queued = self._app._queue_security_action_row(
-                            conn, alert, "allow_panel_domains", {"domains": domains}, requested_by
-                        )
-                elif alert["alert_type"] == "socks_weak_auth" and alert["runtime"] in ("podman", "incus"):
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "release_socks_auth", {}, requested_by
-                    )
-            elif decision == "dismiss_once":
-                conn.execute("UPDATE security_alerts SET status='dismissed' WHERE id=?", (alert_id,))
-            elif decision == "resolve":
-                conn.execute("UPDATE security_alerts SET status='resolved' WHERE id=?", (alert_id,))
-            elif decision == "release_udp_throttle":
-                conn.execute("UPDATE security_alerts SET status='resolved' WHERE id=?", (alert_id,))
-                action, queued = self._app._queue_security_action_row(
-                    conn, alert, "release_udp_throttle", {}, requested_by
+                inv_mod.sync_states(conn, alert["host_id"], now, alert_id=alert["id"])
+                host_id = str(alert["host_id"])
+                conn.commit()
+                return (
+                    self._app._action_item(action) if action is not None else None,
+                    queued,
+                    host_id,
                 )
-            elif decision == "apply_udp_throttle":
-                action, queued = self._app._queue_security_action_row(
-                    conn, alert, "apply_udp_throttle", {"rate_mbps": 10, "duration": 3600}, requested_by
-                )
-            elif decision in ("freeze_container", "unfreeze_container"):
-                if alert["runtime"] not in ("podman", "incus", "runman") or not alert["container_name"]:
-                    raise HTTPException(status_code=400, detail="当前运行时或目标实例不支持封禁/冻结操作")
-                details = self._app._alert_action_evidence(alert)
-                freeze_params: Dict[str, Any] = {}
-                if details.get("instance_id"):
-                    freeze_params["instance_id"] = str(details.get("instance_id"))
-                if details.get("pid") and str(details.get("pid")).isdigit():
-                    freeze_params["pid"] = int(details["pid"])
-                if decision == "freeze_container":
-                    conn.execute("UPDATE security_alerts SET status='remediated' WHERE id=?", (alert_id,))
-                action, queued = self._app._queue_security_action_row(
-                    conn, alert, decision, freeze_params, requested_by
-                )
-            elif decision in ("apply_container_connlimit", "release_container_connlimit"):
-                if getattr(request.state, "dashboard_role", "admin") != "admin":
-                    raise HTTPException(status_code=403, detail="只有管理员可以修改容器连接限制")
-                if (
-                    alert["alert_type"] != "container_connection_count"
-                    or alert["runtime"] not in {"incus", "runman"}
-                    or alert["project"] != "default"
-                    or not alert["container_name"]
-                ):
-                    raise HTTPException(
-                        status_code=400, detail="临时 TCP 限额仅适用于 default 项目内已接入的 Incus/Runman 连接数告警"
-                    )
-                if decision == "apply_container_connlimit":
-                    raw_limit = payload.get("max_connections", 500)
-                    raw_duration = payload.get("duration_seconds", 1800)
-                    if type(raw_limit) is not int or not 100 <= raw_limit <= 10000:
-                        raise HTTPException(status_code=400, detail="TCP 连接限额必须在 100–10000 之间")
-                    if type(raw_duration) is not int or not 300 <= raw_duration <= 3600:
-                        raise HTTPException(status_code=400, detail="限额有效期必须在 300–3600 秒之间")
-                    node_id, instance_id, evidence = self._app._fresh_connlimit_identity(
-                        conn, alert, now, raw_limit
-                    )
-                    active = conn.execute(
-                        "SELECT params_json,status FROM security_actions WHERE host_id=? AND runtime=? AND project='default' AND container_name=? AND action_type='apply_container_connlimit' AND status='succeeded' ORDER BY id DESC LIMIT 1",
-                        (alert["host_id"], alert["runtime"], alert["container_name"]),
-                    ).fetchone()
-                    if active is not None:
-                        try:
-                            active_params = json.loads(active["params_json"] or "{}")
-                        except (TypeError, ValueError):
-                            active_params = {}
-                        if not isinstance(active_params, dict) or not active_params.get("instance_id"):
-                            raise HTTPException(
-                                status_code=409, detail="已有连接限制记录无法核实；为避免重复应用，请等待其自动过期"
-                            )
-                        active_lease = active_params.get("lease_expires_at")
-                        if active_params.get("instance_id") == instance_id and type(active_lease) is not int:
-                            raise HTTPException(status_code=409, detail="已有连接限制的过期时间无法核实；请等待节点自动清理")
-                        if active_params.get("instance_id") == instance_id and active_lease > now:
-                            raise HTTPException(
-                                status_code=409, detail="该实例已有未过期的连接限制；请先解除或等待自动过期"
-                            )
-                    params = {
-                        **evidence,
-                        "expected_node_id": node_id,
-                        "instance_id": instance_id,
-                        "policy_id": secrets.token_hex(16),
-                        "max_connections": raw_limit,
-                        "lease_expires_at": now + raw_duration,
-                        "reason": "admin_requested_connection_limit",
-                    }
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "apply_container_connlimit", params, requested_by
-                    )
-                else:
-                    latest = conn.execute(
-                        "SELECT * FROM security_actions WHERE alert_id=? AND action_type IN ('apply_container_connlimit','release_container_connlimit') ORDER BY id DESC LIMIT 1",
-                        (alert_id,),
-                    ).fetchone()
-                    if latest is None or latest["action_type"] != "apply_container_connlimit" or latest["status"] != "succeeded":
-                        raise HTTPException(status_code=409, detail="没有可解除的已生效 TCP 限额")
-                    try:
-                        applied = json.loads(latest["params_json"] or "{}")
-                    except (TypeError, ValueError):
-                        applied = {}
-                    applied_lease = applied.get("lease_expires_at") if isinstance(applied, dict) else None
-                    if type(applied_lease) is not int or applied_lease <= now:
-                        raise HTTPException(status_code=409, detail="该 TCP 限额已自动过期")
-                    host = conn.execute("SELECT node_id,last_seen FROM hosts WHERE host_id=?", (alert["host_id"],)).fetchone()
-                    if host is None or not host["node_id"] or now - int(host["last_seen"] or 0) > stale_seconds:
-                        raise HTTPException(status_code=409, detail="节点离线或身份不可校验；现有限额仍会由节点自动过期")
-                    params = {
-                        "expected_node_id": str(host["node_id"]),
-                        "instance_id": str(applied.get("instance_id") or ""),
-                        "policy_id": str(applied.get("policy_id") or ""),
-                        "action_expires_at": now + 300,
-                        "lease_expires_at": applied_lease,
-                    }
-                    if not re.fullmatch(r"[0-9a-f]{32}", params["policy_id"]) or not params["instance_id"]:
-                        raise HTTPException(status_code=409, detail="已生效限额缺少安全撤销标识；等待自动过期")
-                    action, queued = self._app._queue_security_action_row(
-                        conn, alert, "release_container_connlimit", params, requested_by
-                    )
-            else:
-                conn.execute("DELETE FROM security_alert_policies WHERE fingerprint=?", (alert["fingerprint"],))
-                conn.execute("UPDATE security_alerts SET status='active' WHERE id=?", (alert_id,))
-                if alert["alert_type"] == "unauthorized_panel_pairing" and alert["runtime"] in (
-                    "podman",
-                    "incus",
-                    "runman",
-                ):
-                    domains = self._app._alert_action_evidence(alert).get("unapproved_domains") or []
-                    if domains:
-                        action, queued = self._app._queue_security_action_row(
-                            conn, alert, "disallow_panel_domains", {"domains": domains}, requested_by
-                        )
+            finally:
+                conn.close()
 
-            conn.execute(
-                """
-                INSERT INTO security_alert_decisions(
-                    alert_id, fingerprint, decision, requested_by, created_at
-                ) VALUES(?,?,?,?,?)
-                """,
-                (alert_id, alert["fingerprint"], decision, requested_by, now),
-            )
-            inv_mod.sync_states(conn, alert["host_id"], now, alert_id=alert["id"])
-            host_id = str(alert["host_id"])
-            conn.commit()
-        finally:
-            conn.close()
+        action_item, queued, host_id = await asyncio.to_thread(_apply_disposition_sync)
         self._app.publish_live_event("alert", host_id)
         try:
-            self._app.sync_configured_bot_alert_messages(alert_id=alert_id)
+            await asyncio.to_thread(self._app.sync_configured_bot_alert_messages, alert_id=alert_id)
         except Exception as exc:
             print(f"telegram sync on disposition {alert_id} failed: {exc}")
         return JSONResponse(
-            status_code=202 if action is not None and queued else 200,
+            status_code=202 if action_item is not None and queued else 200,
             content={
                 "ok": True,
                 "decision": decision,
                 "queued": queued,
-                "action": self._app._action_item(action) if action is not None else None,
+                "action": action_item,
             },
         )
 
@@ -1487,143 +1586,152 @@ class AlertService:
         ):
             raise HTTPException(status_code=400, detail="invalid decision")
 
-        conn = self._app.db()
-        try:
-            identity = (host_id, runtime, project, container_name)
-            selected_alert_id = None
-            if alert_id is not None:
-                alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
-                if alert is None:
-                    raise HTTPException(status_code=404, detail="alert not found")
-                alert_identity = (
-                    str(alert["host_id"] or ""),
-                    str(alert["runtime"] or ""),
-                    str(alert["project"] or ""),
-                    str(alert["container_name"] or ""),
-                )
-                if (
-                    alert_identity[0] != identity[0]
-                    or alert_identity[1] != identity[1]
-                    or alert_identity[3] != identity[3]
-                    or (alert_identity[2] and identity[2] and alert_identity[2] != identity[2])
-                ):
-                    raise HTTPException(
-                        status_code=409, detail="alert_id 与目标主机、运行时、项目或容器不匹配"
+        requested_by = str(
+            getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
+        )[:100]
+
+        def _container_disposition_sync() -> tuple[Optional[int], Optional[Dict[str, Any]]]:
+            conn = self._app.db()
+            try:
+                identity = (host_id, runtime, project, container_name)
+                selected_alert_id = None
+                alert = None
+                if alert_id is not None:
+                    alert = conn.execute("SELECT * FROM security_alerts WHERE id=?", (alert_id,)).fetchone()
+                    if alert is None:
+                        raise HTTPException(status_code=404, detail="alert not found")
+                    alert_identity = (
+                        str(alert["host_id"] or ""),
+                        str(alert["runtime"] or ""),
+                        str(alert["project"] or ""),
+                        str(alert["container_name"] or ""),
                     )
-                selected_alert_id = int(alert["id"])
-            else:
-                actionable_types = tuple(sorted(self._app._ACTIONABLE_ALERT_TYPES))
-                placeholders = ",".join("?" for _ in actionable_types)
-                alert = conn.execute(
-                    f"""
-                    SELECT * FROM security_alerts
-                    WHERE host_id=? AND runtime=?
-                      AND (project=? OR project='' OR ?='')
-                      AND container_name=?
-                      AND status='active' AND alert_type IN ({placeholders})
-                    ORDER BY id DESC LIMIT 1
-                    """,
-                    (host_id, runtime, project, project, container_name, *actionable_types),
-                ).fetchone()
-                if alert is None and decision == "resolve":
+                    if (
+                        alert_identity[0] != identity[0]
+                        or alert_identity[1] != identity[1]
+                        or alert_identity[3] != identity[3]
+                        or (alert_identity[2] and identity[2] and alert_identity[2] != identity[2])
+                    ):
+                        raise HTTPException(
+                            status_code=409, detail="alert_id 与目标主机、运行时、项目或容器不匹配"
+                        )
+                    selected_alert_id = int(alert["id"])
+                else:
+                    actionable_types = tuple(sorted(self._app._ACTIONABLE_ALERT_TYPES))
+                    placeholders = ",".join("?" for _ in actionable_types)
                     alert = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM security_alerts
                         WHERE host_id=? AND runtime=?
                           AND (project=? OR project='' OR ?='')
                           AND container_name=?
-                          AND status='active'
+                          AND status='active' AND alert_type IN ({placeholders})
                         ORDER BY id DESC LIMIT 1
                         """,
-                        (host_id, runtime, project, project, container_name),
+                        (host_id, runtime, project, project, container_name, *actionable_types),
                     ).fetchone()
-                if alert is not None:
-                    selected_alert_id = int(alert["id"])
+                    if alert is None and decision == "resolve":
+                        alert = conn.execute(
+                            """
+                            SELECT * FROM security_alerts
+                            WHERE host_id=? AND runtime=?
+                              AND (project=? OR project='' OR ?='')
+                              AND container_name=?
+                              AND status='active'
+                            ORDER BY id DESC LIMIT 1
+                            """,
+                            (host_id, runtime, project, project, container_name),
+                        ).fetchone()
+                    if alert is not None:
+                        selected_alert_id = int(alert["id"])
 
-            if selected_alert_id is not None:
-                conn.close()
-                return await self._app.set_security_alert_disposition(selected_alert_id, request)
+                if selected_alert_id is not None:
+                    return selected_alert_id, None
 
-            if decision in (
-                "release_udp_throttle", "apply_udp_throttle", "freeze_container", "unfreeze_container",
-                "apply_udp_blackhole", "release_udp_blackhole", "apply_anti_spoof", "release_anti_spoof",
-            ):
-                now = int(time.time())
-                action_type = decision
-                params = {"rate_mbps": 10, "duration": 3600} if decision == "apply_udp_throttle" else {}
-                requested_by = str(
-                    getattr(request.state, "dashboard_user", self._app.DASHBOARD_USERNAME or "dashboard")
-                )[:100]
-                cur = conn.execute(
-                    """
-                    INSERT INTO security_actions(
-                        alert_id, host_id, runtime, project, container_name, action_type, params_json,
-                        status, requested_by, created_at, updated_at
-                    ) VALUES(0,?,?,?,?,?,?,'queued',?,?,?)
-                    """,
-                    (
-                        host_id,
-                        runtime,
-                        project,
-                        container_name,
-                        action_type,
-                        json.dumps(params, ensure_ascii=False),
-                        requested_by,
-                        now,
-                        now,
-                    ),
-                )
-                action_row = conn.execute("SELECT * FROM security_actions WHERE id=?", (cur.lastrowid,)).fetchone()
-                conn.commit()
-                conn.close()
-                self._app.publish_live_event("alert", host_id)
-                return JSONResponse(
-                    status_code=202,
-                    content={
-                        "ok": True,
-                        "decision": decision,
-                        "queued": True,
-                        "action": self._app._action_item(action_row) if action_row is not None else None,
-                    },
-                )
-            if alert is None:
+                if decision in (
+                    "release_udp_throttle", "apply_udp_throttle", "freeze_container", "unfreeze_container",
+                    "apply_udp_blackhole", "release_udp_blackhole", "apply_anti_spoof", "release_anti_spoof",
+                ):
+                    now = int(time.time())
+                    action_type = decision
+                    params = {"rate_mbps": 10, "duration": 3600} if decision == "apply_udp_throttle" else {}
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        """
+                        INSERT INTO security_actions(
+                            alert_id, host_id, runtime, project, container_name, action_type, params_json,
+                            status, requested_by, created_at, updated_at
+                        ) VALUES(0,?,?,?,?,?,?,'queued',?,?,?)
+                        """,
+                        (
+                            host_id,
+                            runtime,
+                            project,
+                            container_name,
+                            action_type,
+                            json.dumps(params, ensure_ascii=False),
+                            requested_by,
+                            now,
+                            now,
+                        ),
+                    )
+                    action_row = conn.execute("SELECT * FROM security_actions WHERE id=?", (cur.lastrowid,)).fetchone()
+                    conn.commit()
+                    return None, self._app._action_item(action_row) if action_row is not None else None
                 raise HTTPException(status_code=404, detail="未找到该容器对应的可处置活动安全告警记录")
-            selected_alert_id = int(alert["id"])
-        finally:
-            conn.close()
-        return await self._app.set_security_alert_disposition(selected_alert_id, request)
+            finally:
+                conn.close()
+
+        selected_alert_id, action_item = await asyncio.to_thread(_container_disposition_sync)
+        if selected_alert_id is not None:
+            return await self._app.set_security_alert_disposition(selected_alert_id, request)
+        self._app.publish_live_event("alert", host_id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "ok": True,
+                "decision": decision,
+                "queued": True,
+                "action": action_item,
+            },
+        )
 
     def security_actions(self, limit: int = 200) -> JSONResponse:
         limit = max(1, min(limit, 1000))
         conn = self._app.db()
-        rows = conn.execute("SELECT * FROM security_actions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        conn.close()
-        return JSONResponse(content={"items": [self._app._action_item(row) for row in rows]})
+        try:
+            rows = conn.execute("SELECT * FROM security_actions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return JSONResponse(content={"items": [self._app._action_item(row) for row in rows]})
+        finally:
+            conn.close()
 
     def security_alerts(self, active_only: bool = True, limit: int = 200) -> JSONResponse:
         limit = max(1, min(limit, 1000))
         stale_seconds = self._app.STALE_SECONDS
         conn = self._app.db()
-        if active_only:
-            rows = conn.execute(
-                """
-                SELECT a.* FROM security_alerts a
-                LEFT JOIN hosts h ON h.host_id=a.host_id
-                WHERE a.status='active'
-                  AND a.alert_type<>'admission_unverified'
-                  AND a.alert_type <> 'speedtest_attempt_blocked'
-                  AND (a.container_name<>'' OR h.host_id IS NULL OR h.last_seen>=?)
-                ORDER BY a.last_seen DESC, a.id DESC LIMIT ?
-                """,
-                (int(time.time()) - stale_seconds, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM security_alerts ORDER BY last_seen DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        items = [self._app._security_alert_item(conn, row) for row in rows]
-        conn.close()
+        try:
+            if active_only:
+                rows = conn.execute(
+                    """
+                    SELECT a.* FROM security_alerts a
+                    LEFT JOIN hosts h ON h.host_id=a.host_id
+                    WHERE a.status='active'
+                      AND a.alert_type<>'admission_unverified'
+                      AND a.alert_type <> 'speedtest_attempt_blocked'
+                      AND (a.container_name<>'' OR h.host_id IS NULL OR h.last_seen>=?)
+                    ORDER BY a.last_seen DESC, a.id DESC LIMIT ?
+                    """,
+                    (int(time.time()) - stale_seconds, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM security_alerts ORDER BY last_seen DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            preloaded = self._preload_alert_item_state(conn, rows)
+            items = [self._app._security_alert_item(conn, row, preloaded=preloaded) for row in rows]
+        finally:
+            conn.close()
         active_count = sum(1 for item in items if item["status"] == "active") if not active_only else len(items)
         return JSONResponse(content={"items": items, "active_count": active_count})
 
@@ -1672,26 +1780,29 @@ class AlertService:
             params.extend([like_query, like_query, like_query, like_query, like_query])
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         conn = self._app.db()
-        total = int(conn.execute(f"SELECT COUNT(*) FROM security_alerts{where_sql}", params).fetchone()[0])
-        rows = conn.execute(
-            f"SELECT * FROM security_alerts{where_sql} ORDER BY last_seen DESC, id DESC LIMIT ? OFFSET ?",
-            (*params, limit, offset),
-        ).fetchall()
-        counts = {item: 0 for item in ("all", *sorted(valid_statuses))}
-        for count_row in conn.execute("SELECT status, COUNT(*) AS count FROM security_alerts GROUP BY status").fetchall():
-            current_status = str(count_row["status"])
-            counts[current_status] = int(count_row["count"])
-            counts["all"] += int(count_row["count"])
-        alert_types = [
-            str(item["alert_type"])
-            for item in conn.execute("SELECT DISTINCT alert_type FROM security_alerts ORDER BY alert_type").fetchall()
-        ]
-        hosts = [
-            str(item["host_id"])
-            for item in conn.execute("SELECT DISTINCT host_id FROM security_alerts ORDER BY host_id").fetchall()
-        ]
-        items = [self._app._security_alert_item(conn, row) for row in rows]
-        conn.close()
+        try:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM security_alerts{where_sql}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT * FROM security_alerts{where_sql} ORDER BY last_seen DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+            counts = {item: 0 for item in ("all", *sorted(valid_statuses))}
+            for count_row in conn.execute("SELECT status, COUNT(*) AS count FROM security_alerts GROUP BY status").fetchall():
+                current_status = str(count_row["status"])
+                counts[current_status] = int(count_row["count"])
+                counts["all"] += int(count_row["count"])
+            alert_types = [
+                str(item["alert_type"])
+                for item in conn.execute("SELECT DISTINCT alert_type FROM security_alerts ORDER BY alert_type").fetchall()
+            ]
+            hosts = [
+                str(item["host_id"])
+                for item in conn.execute("SELECT DISTINCT host_id FROM security_alerts ORDER BY host_id").fetchall()
+            ]
+            preloaded = self._preload_alert_item_state(conn, rows)
+            items = [self._app._security_alert_item(conn, row, preloaded=preloaded) for row in rows]
+        finally:
+            conn.close()
         return JSONResponse(
             content={
                 "items": items,

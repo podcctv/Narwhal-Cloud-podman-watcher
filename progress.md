@@ -1,6 +1,18 @@
 # 当前进展与待办
 
-更新时间：2026-11-24（Asia/Shanghai）
+更新时间：2026-12-14（Asia/Shanghai）
+
+## Phase 47：Rust Agent、Server 与 Frontend 全链路性能优化与 Review 修复（v2.2.10）
+
+- **Rust `narwhal-agent` 热路径与边界修复（`rust/crates/`）**：
+  - `geoip-probe` `DB_CACHE` 改为 `Arc<MmdbDb>` 避免每次查询整库拷贝；`admission-guard` 合并 L4 解析并仅在缺失/畸形 SNI 且启用 CN 阻断时惰性查询 GeoIP，策略未变更时跳过重复落盘；
+  - `socket-sec` 使用 `BufReader` 与栈数组流式解析 `/proc/net/*` 和 conntrack；`agent-core` 按轮复用 `preparse_containers` 与规范化 cgroup 边界（`cpu_guard_exec`、`resource_guard_exec`），`host_audit` 改用有界 `SeekFrom::Start` 扫描 SSH 日志，单轮 `O(N)` 批量计算容器 `unique_ips`（修复 `state_hex` 匹配缺失）并以 `VecDeque` 替代 `Vec::remove(0)`。
+- **Server SQLite 锁、批量查询与异步卸载优化（`server/`、`tests/test_server_perf_v3.py`）**：
+  - 修复 `reach_monitor` 双栈 `ON CONFLICT` 覆盖 IPv4 字段的缺陷并改用窗口函数 `ROW_NUMBER()` 与快速索引检查；为 `app.py`、`buyer_notifications.py`、`ip_reputation.py`、`reach_monitor.py` 补充 `BEGIN IMMEDIATE` 事务规范与连接 `try/finally` 清理；
+  - 在 `security_routes.py`、`operations.py`、`operations_api.py`、`alert_service.py` 中消除 N+1 查询并补充保留索引（`idx_ops_rollups_bucket`、`idx_reach_hist_checked_at`、`idx_security_actions_status_updated`）；将多处同步 SQLite/HTTP 调用卸载至 `asyncio.to_thread`。
+- **Frontend 渲染性能、ECharts 生命周期与竞态修复（`frontend/src/`、`server/static/`）**：
+  - 修复 `NetworkChart`/`ResourceChart` `<0.01` Mbps 转 `NaN` 问题并分离 ECharts 挂载/销毁与 `ResizeObserver` 生命周期；`api/client.ts` 与 `StatsAnalyticsView` 保留原始 `runtime` 标识；
+  - 为 `ContainerDrawer` 及子面板补齐容器切换重置、单调请求序号与卸载防护；通过 `WeakMap` 告警索引、`HostReachabilityBadge` 60s TTL/并发去重缓存与 `React.memo`（含 `MemoTelemetrySection` 包装）消除 1 秒倒计时触发的整页重渲染并重建 `server/static/`。
 
 ## Phase 46：容器主动资源限额与 Watcher 自动限制双向联动闭环（v2.2.8）
 

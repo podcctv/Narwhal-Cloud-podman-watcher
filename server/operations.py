@@ -46,6 +46,7 @@ def initialize(conn):
       rx REAL DEFAULT 0,tx REAL DEFAULT 0,covered REAL DEFAULT 0,gaps INTEGER DEFAULT 0,estimated INTEGER DEFAULT 0,
       cpu_sum REAL DEFAULT 0,mem_sum REAL DEFAULT 0,peak_connections INTEGER DEFAULT 0,PRIMARY KEY(entity,period,bucket));
     CREATE INDEX IF NOT EXISTS idx_ops_rollups_period_bucket ON ops_rollups(period,bucket);
+    CREATE INDEX IF NOT EXISTS idx_ops_rollups_bucket ON ops_rollups(bucket);
     CREATE TABLE IF NOT EXISTS ops_policies(entity TEXT PRIMARY KEY,profile TEXT,payload TEXT,updated_at INTEGER);
     CREATE TABLE IF NOT EXISTS ops_incidents(id INTEGER PRIMARY KEY,entity TEXT,kind TEXT,status TEXT,opened_at INTEGER,last_seen INTEGER,payload TEXT);
     CREATE INDEX IF NOT EXISTS idx_ops_incidents_entity ON ops_incidents(entity,last_seen);
@@ -207,15 +208,47 @@ def identity(node, runtime="host", project="", name="__host__"):
     return json.dumps([node, runtime, project, name], ensure_ascii=False, separators=(",", ":"))
 
 
-def policy(conn, entity):
-    parts = loads(entity, [])
-    host = identity(parts[0]) if parts else entity
-    row = conn.execute("SELECT * FROM ops_policies WHERE entity IN (?,?) ORDER BY entity=? DESC LIMIT 1", (entity, host, entity)).fetchone()
+def _build_policy(row):
     profile = row["profile"] if row else "general"
     saved = loads(row["payload"]) if row else {}
     return {"profile": profile, "monthly_quota_bytes":0, "quota_warning":.8, "silent_until":0,
             "bandwidth_mbps":0, "bandwidth_ratio":.9, "bandwidth_duration_seconds":600,
             **PROFILES.get(profile, PROFILES["general"]), **saved}
+
+
+def policy(conn, entity):
+    parts = loads(entity, [])
+    host = identity(parts[0]) if parts else entity
+    row = conn.execute("SELECT * FROM ops_policies WHERE entity IN (?,?) ORDER BY entity=? DESC LIMIT 1", (entity, host, entity)).fetchone()
+    return _build_policy(row)
+
+
+def policies_for_entities(conn, entities):
+    """Resolve effective policy dicts for many entities in batched queries."""
+    if not entities:
+        return {}
+    host_map = {}
+    lookup_keys = set()
+    for entity in entities:
+        parts = loads(entity, [])
+        host = identity(parts[0]) if parts else entity
+        host_map[entity] = host
+        lookup_keys.add(entity)
+        lookup_keys.add(host)
+    rows_by_entity = {}
+    keys_list = list(lookup_keys)
+    for idx in range(0, len(keys_list), 500):
+        chunk = keys_list[idx:idx + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT entity, profile, payload FROM ops_policies WHERE entity IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            rows_by_entity[row["entity"]] = row
+    return {
+        entity: _build_policy(rows_by_entity.get(entity) or rows_by_entity.get(host_map[entity]))
+        for entity in entities
+    }
 
 
 def bandwidth_capacity(conn, host, c, entity, ts):

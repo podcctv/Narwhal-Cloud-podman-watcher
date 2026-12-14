@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Globe,
   AlertTriangle,
@@ -260,6 +260,18 @@ export const ReachCheckPanel: React.FC<ReachCheckPanelProps> = ({
   const [summary, setSummary] = useState<ReachCheckSummary | null>(null);
   const [liveResults, setLiveResults] = useState<RegionResult[]>([]);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const [showAdvice, setShowAdvice] = useState(true);
   const [filterGroup, setFilterGroup] = useState<'all' | 'cn' | 'apac' | 'emea' | 'am'>('all');
 
@@ -445,9 +457,19 @@ export const ReachCheckPanel: React.FC<ReachCheckPanelProps> = ({
       `国内平均: ${summary.stats.cnAverageMs ? `${summary.stats.cnAverageMs}ms` : '异常'} | 全球平均: ${summary.stats.globalAverageMs ? `${summary.stats.globalAverageMs}ms` : '异常'}`,
       `检测时间: ${new Date(summary.checkedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}`,
     ];
-    navigator.clipboard.writeText(lines.join('\n'));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    const reportText = lines.join('\n');
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(reportText).then(() => {
+        if (!isMountedRef.current) return;
+        setCopied(true);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          if (isMountedRef.current) setCopied(false);
+        }, 2000);
+      }).catch(() => {
+        // Ignore clipboard permission errors in non-HTTPS or unfocused contexts
+      });
+    }
   };
 
   const filteredResults = useMemo(() => {

@@ -14,7 +14,7 @@ use resource_guard_exec::{IoGuardEnforcer, MemoryGuardEnforcer};
 pub mod gfw_probe;
 pub mod host_audit;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -850,17 +850,24 @@ impl AgentState {
             .effective_avg();
         let host_devices = self.sample_host_disks(dt);
 
+        let parsed_containers =
+            preparse_containers(containers, Some((&self.proc_root, &self.cgroup_root)));
         let (mem_samples, cpu_samples, mut metrics_by_key) =
-            extract_container_guard_samples_and_metrics(
+            extract_container_guard_samples_and_metrics_parsed(
                 &mut self.prev_container_cpu,
                 containers,
+                &parsed_containers,
                 timestamp,
                 host_cpu_sample.logical_cpus,
-                Some((&self.proc_root, &self.cgroup_root)),
             );
-        let io_samples = self.extract_container_io_samples(containers, dt);
+        let io_samples =
+            self.extract_container_io_samples_parsed(containers, &parsed_containers, dt);
         let ((total_rx_bps, total_tx_bps, total_rx_pps, total_tx_pps), per_container_net) =
-            self.compute_container_net_rates_with_per_container(containers, dt);
+            self.compute_container_net_rates_with_per_container_parsed(
+                containers,
+                &parsed_containers,
+                dt,
+            );
         for (key, (rx_bps, tx_bps, tc_avail, tc_rx, tc_tx, tc_epoch)) in per_container_net {
             let m = metrics_by_key.entry(key).or_default();
             m.net_rx_bps = rx_bps;
@@ -966,9 +973,10 @@ impl AgentState {
             .build_status_and_alerts(containers, &io_decisions, host_io_psi);
 
         let (containers_json, container_alerts_base_json) =
-            self.build_container_telemetry_and_alerts_with_guards(
+            self.build_container_telemetry_and_alerts_with_guards_parsed(
                 config,
                 containers,
+                Some(&parsed_containers),
                 timestamp,
                 &mut metrics_by_key,
                 &cpu_guard_status_by_key,
@@ -1001,7 +1009,8 @@ impl AgentState {
             Vec::new()
         };
         let suspicious_json = serialize_suspicious_findings_json(&suspicious_findings);
-        let socket_abuse_input = aggregate_socket_abuse_from_containers(containers, timestamp);
+        let socket_abuse_input =
+            aggregate_socket_abuse_from_parsed(containers, &parsed_containers, timestamp);
         let socket_verdict = evaluate_socket_abuse(&socket_abuse_input);
         let socket_abuse_json = socket_verdict.to_json();
         let security_alerts_base = build_security_alerts_json(&socket_verdict, &suspicious_findings);
@@ -1287,25 +1296,33 @@ impl AgentState {
         samples
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn extract_container_io_samples(
         &mut self,
         containers: &[ContainerSample],
+        dt: Option<f64>,
+    ) -> Vec<IoContainerSample> {
+        let parsed = preparse_containers(containers, Some((&self.proc_root, &self.cgroup_root)));
+        self.extract_container_io_samples_parsed(containers, &parsed, dt)
+    }
+
+    fn extract_container_io_samples_parsed(
+        &mut self,
+        containers: &[ContainerSample],
+        parsed_containers: &[ParsedContainerSamples],
         dt: Option<f64>,
     ) -> Vec<IoContainerSample> {
         let mut samples = Vec::new();
         let mut next_io: HashMap<String, HashMap<String, (u64, u64, u64, u64)>> =
             HashMap::with_capacity(containers.len());
 
-        for c in containers {
+        for (idx, c) in containers.iter().enumerate() {
             let key = container_guard_key(c);
             if key.is_empty() {
                 continue;
             }
-            let Some(cg_val) = c
-                .cgroup_metrics_json
-                .as_deref()
-                .and_then(|s| actions::parse_json(s).ok())
-            else {
+            let parsed = parsed_containers.get(idx);
+            let Some(cg_val) = parsed.and_then(|p| p.cgroup.as_ref()) else {
                 continue;
             };
             let Some(devices) = cg_val
@@ -1350,11 +1367,10 @@ impl AgentState {
             }
 
             if !device_rates.is_empty() {
-                let original_limits = resource_guard_exec::read_container_io_max_map(
-                    &self.proc_root,
-                    &self.cgroup_root,
-                    c,
-                );
+                let original_limits = parsed
+                    .and_then(|p| p.cgroup_boundary.as_deref())
+                    .map(resource_guard_exec::read_io_max_map_from_boundary)
+                    .unwrap_or_default();
                 samples.push(IoContainerSample {
                     key: key.clone(),
                     device_rates,
@@ -1368,17 +1384,10 @@ impl AgentState {
         samples
     }
 
-    fn compute_container_net_rates(
+    fn compute_container_net_rates_with_per_container_parsed(
         &mut self,
         containers: &[ContainerSample],
-        dt: Option<f64>,
-    ) -> (f64, f64, f64, f64) {
-        self.compute_container_net_rates_with_per_container(containers, dt).0
-    }
-
-    fn compute_container_net_rates_with_per_container(
-        &mut self,
-        containers: &[ContainerSample],
+        parsed_containers: &[ParsedContainerSamples],
         dt: Option<f64>,
     ) -> (
         (f64, f64, f64, f64),
@@ -1394,15 +1403,12 @@ impl AgentState {
             HashMap::with_capacity(containers.len());
         let mut traffic_samples = Vec::with_capacity(containers.len());
 
-        for c in containers {
+        for (idx, c) in containers.iter().enumerate() {
             let key = container_guard_key(c);
             if key.is_empty() {
                 continue;
             }
-            let Some(pm_val) = c
-                .pid_metrics_json
-                .as_deref()
-                .and_then(|s| actions::parse_json(s).ok())
+            let Some(pm_val) = parsed_containers.get(idx).and_then(|p| p.pid_metrics.as_ref())
             else {
                 continue;
             };
@@ -1919,15 +1925,8 @@ pub fn evaluate_udp_flood_candidate(
     }
 }
 
-fn extract_net_counters(c: &ContainerSample) -> (u64, u64, u64, u64) {
-    let Some(pm_val) = c
-        .pid_metrics_json
-        .as_deref()
-        .and_then(|s| actions::parse_json(s).ok())
-    else {
-        return (0, 0, 0, 0);
-    };
-    let Some(net) = pm_val.get("net") else {
+fn extract_net_counters_from_val(pm_val: Option<&actions::JsonValue>) -> (u64, u64, u64, u64) {
+    let Some(net) = pm_val.and_then(|v| v.get("net")) else {
         return (0, 0, 0, 0);
     };
     let rx_bytes = net.get("rx_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2038,26 +2037,83 @@ fn extract_live_listeners_and_sockets_with_procs(
     bool,
     Vec<abuse_guard::SocketRecord>,
 ) {
-    let raw_opt = c.socket_tables_json.clone().or_else(|| {
-        #[cfg(unix)]
-        {
-            c.pid
-                .filter(|&p| p > 1)
-                .map(|p| socket_sec::collect_socket_tables_from_root(proc_root, p))
+    let owned_val = c
+        .socket_tables_json
+        .as_deref()
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                let _ = c.pid;
+                None
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
+        .and_then(|raw| actions::parse_json(raw).ok())
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                if c.socket_tables_json.is_none() {
+                    c.pid
+                        .filter(|&p| p > 1)
+                        .and_then(|p| {
+                            actions::parse_json(&socket_sec::collect_socket_tables_from_root(
+                                proc_root, p,
+                            ))
+                            .ok()
+                        })
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = proc_root;
+                None
+            }
+        });
+    extract_live_listeners_and_sockets_with_parsed(c, proc_root, scoped_procs, owned_val.as_ref())
+}
+
+fn extract_live_listeners_and_sockets_with_parsed(
+    c: &ContainerSample,
+    proc_root: &Path,
+    scoped_procs: &[abuse_guard::ScopedHostProcess],
+    parsed_socket_tables: Option<&actions::JsonValue>,
+) -> (
+    Vec<protocol_guard::vmess::ServiceListener>,
+    bool,
+    Vec<abuse_guard::SocketRecord>,
+) {
+    let fallback_val;
+    let val = match parsed_socket_tables {
+        Some(v) => v,
+        None => {
+            let Some(raw) = c.socket_tables_json.clone().or_else(|| {
+                #[cfg(unix)]
+                {
+                    c.pid
+                        .filter(|&p| p > 1)
+                        .map(|p| socket_sec::collect_socket_tables_from_root(proc_root, p))
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            }) else {
+                return (Vec::new(), false, Vec::new());
+            };
+            let Ok(parsed) = actions::parse_json(&raw) else {
+                return (Vec::new(), false, Vec::new());
+            };
+            fallback_val = parsed;
+            &fallback_val
         }
-        #[cfg(not(unix))]
-        {
-            None
-        }
-    });
-    let Some(raw) = raw_opt else {
-        return (Vec::new(), false, Vec::new());
     };
-    let Ok(val) = runtime_drivers::JsonVal::parse(&raw) else {
-        return (Vec::new(), false, Vec::new());
-    };
-    let available = val.get_bool("available").unwrap_or(false);
-    let malformed = val.get_bool("malformed").unwrap_or(true);
+    let available = val.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
+    let malformed = val.get("malformed").and_then(|v| v.as_bool()).unwrap_or(true);
     let complete = available && !malformed;
 
     let inode_owners = if !scoped_procs.is_empty() {
@@ -2070,16 +2126,16 @@ fn extract_live_listeners_and_sockets_with_procs(
     let mut sockets = Vec::new();
 
     for (field, proto_name) in [("tcp_entries", "tcp"), ("udp_entries", "udp")] {
-        let Some(entries) = val.get(field).and_then(|v| v.as_arr()) else {
+        let Some(entries) = val.get(field).and_then(|v| v.as_array()) else {
             continue;
         };
         for entry in entries {
-            let local_ip = entry.get_str("local_ip").unwrap_or("");
-            let local_port = entry.get_i64("local_port").unwrap_or(0);
-            let remote_ip = entry.get_str("remote_ip").unwrap_or("");
-            let remote_port = entry.get_i64("remote_port").unwrap_or(0);
-            let state_hex = entry.get_str("state_hex").unwrap_or("");
-            let inode = entry.get_i64("inode").unwrap_or(0).max(0) as u64;
+            let local_ip = entry.get("local_ip").and_then(|v| v.as_str()).unwrap_or("");
+            let local_port = entry.get("local_port").and_then(|v| v.as_i64()).unwrap_or(0);
+            let remote_ip = entry.get("remote_ip").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_port = entry.get("remote_port").and_then(|v| v.as_i64()).unwrap_or(0);
+            let state_hex = entry.get("state_hex").and_then(|v| v.as_str()).unwrap_or("");
+            let inode = entry.get("inode").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
             let (owner_pid, owner_comm) = inode_owners
                 .get(&inode)
                 .cloned()
@@ -2490,22 +2546,220 @@ fn is_public_or_non_loopback_ip(ip: &str) -> bool {
     true
 }
 
-fn compute_container_unique_ips(
-    c: &ContainerSample,
-    conntrack_entries: &[ConntrackEntry],
-) -> (usize, usize) {
-    use std::collections::HashSet;
-
-    let container_ips: HashSet<&str> = c
-        .network_addresses
+fn container_ip_set(c: &ContainerSample) -> HashSet<&str> {
+    c.network_addresses
         .iter()
         .filter_map(|raw| raw.trim().split('/').next())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect();
+        .collect()
+}
 
-    let mut inbound_ips: HashSet<String> = HashSet::new();
-    let mut outbound_ips: HashSet<String> = HashSet::new();
+fn count_with_socket_table_unique_ips(
+    st: &actions::JsonValue,
+    container_ips: &HashSet<&str>,
+    conntrack_inbound: &HashSet<&str>,
+    conntrack_outbound: &HashSet<&str>,
+) -> (usize, usize) {
+    let conntrack_had_inbound = !conntrack_inbound.is_empty();
+    let conntrack_had_outbound = !conntrack_outbound.is_empty();
+    if conntrack_had_inbound && conntrack_had_outbound {
+        return (conntrack_inbound.len(), conntrack_outbound.len());
+    }
+
+    let mut tcp_listen: HashSet<u64> = HashSet::new();
+    if let Some(arr) = st.get("listening_ports").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(p) = v.as_u64() {
+                tcp_listen.insert(p);
+            }
+        }
+    }
+    let mut udp_listen: HashSet<u64> = HashSet::new();
+    if let Some(arr) = st.get("udp_listening_ports").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(p) = v.as_u64() {
+                udp_listen.insert(p);
+            }
+        }
+    }
+
+    let mut st_inbound: HashSet<&str> = HashSet::new();
+    let mut st_outbound: HashSet<&str> = HashSet::new();
+
+    if let Some(arr) = st.get("tcp_entries").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let state = entry
+                .get("state_hex")
+                .or_else(|| entry.get("state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if state == "0A" {
+                continue;
+            }
+            let remote_ip = entry.get("remote_ip").and_then(|v| v.as_str()).unwrap_or("");
+            if !is_public_or_non_loopback_ip(remote_ip) || container_ips.contains(remote_ip) {
+                continue;
+            }
+            let local_port = entry.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0);
+            if state == "03" || (local_port > 0 && tcp_listen.contains(&local_port)) {
+                if !conntrack_had_inbound {
+                    st_inbound.insert(remote_ip);
+                }
+            } else if !conntrack_had_outbound {
+                st_outbound.insert(remote_ip);
+            }
+        }
+    }
+    if let Some(arr) = st.get("udp_entries").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let remote_port = entry.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0);
+            if remote_port == 0 {
+                continue;
+            }
+            let remote_ip = entry.get("remote_ip").and_then(|v| v.as_str()).unwrap_or("");
+            if !is_public_or_non_loopback_ip(remote_ip) || container_ips.contains(remote_ip) {
+                continue;
+            }
+            let local_port = entry.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0);
+            if local_port > 0 && udp_listen.contains(&local_port) {
+                if !conntrack_had_inbound {
+                    st_inbound.insert(remote_ip);
+                }
+            } else if !conntrack_had_outbound {
+                st_outbound.insert(remote_ip);
+            }
+        }
+    }
+
+    (
+        if conntrack_had_inbound {
+            conntrack_inbound.len()
+        } else {
+            st_inbound.len()
+        },
+        if conntrack_had_outbound {
+            conntrack_outbound.len()
+        } else {
+            st_outbound.len()
+        },
+    )
+}
+
+/// Compute `(inbound_unique_ips, outbound_unique_ips)` for all containers in a single
+/// pass over `conntrack_entries`, borrowing `&str` directly to avoid per-entry heap strings.
+fn compute_all_container_unique_ips(
+    containers: &[ContainerSample],
+    parsed_containers: Option<&[ParsedContainerSamples]>,
+    conntrack_entries: &[ConntrackEntry],
+) -> Vec<(usize, usize)> {
+    let n = containers.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let container_ip_sets: Vec<HashSet<&str>> =
+        containers.iter().map(container_ip_set).collect();
+    let mut inbound_sets: Vec<HashSet<&str>> = vec![HashSet::new(); n];
+    let mut outbound_sets: Vec<HashSet<&str>> = vec![HashSet::new(); n];
+
+    if !conntrack_entries.is_empty() {
+        let mut ip_to_containers: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, set) in container_ip_sets.iter().enumerate() {
+            for &ip in set {
+                ip_to_containers.entry(ip).or_default().push(idx);
+            }
+        }
+        if !ip_to_containers.is_empty() {
+            let mut matched_inbound = Vec::new();
+            for e in conntrack_entries {
+                let src = e.src.trim();
+                let dst = e.dst.trim();
+                let reply_src = e.reply_src.trim();
+
+                let dst_list = ip_to_containers.get(dst);
+                let reply_list = if reply_src != dst {
+                    ip_to_containers.get(reply_src)
+                } else {
+                    None
+                };
+
+                matched_inbound.clear();
+                if dst_list.is_some() || reply_list.is_some() {
+                    let src_ok = is_public_or_non_loopback_ip(src);
+                    if let Some(indices) = dst_list {
+                        for &idx in indices {
+                            matched_inbound.push(idx);
+                            if src_ok && !container_ip_sets[idx].contains(src) {
+                                inbound_sets[idx].insert(src);
+                            }
+                        }
+                    }
+                    if let Some(indices) = reply_list {
+                        for &idx in indices {
+                            if !matched_inbound.contains(&idx) {
+                                matched_inbound.push(idx);
+                            }
+                            if src_ok && !container_ip_sets[idx].contains(src) {
+                                inbound_sets[idx].insert(src);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(indices) = ip_to_containers.get(src) {
+                    if is_public_or_non_loopback_ip(dst) {
+                        for &idx in indices {
+                            if !matched_inbound.contains(&idx)
+                                && !container_ip_sets[idx].contains(dst)
+                            {
+                                outbound_sets[idx].insert(dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        let counts = if let Some(st) = parsed_containers
+            .and_then(|p| p.get(idx))
+            .and_then(|p| p.socket_tables.as_ref())
+        {
+            count_with_socket_table_unique_ips(
+                st,
+                &container_ip_sets[idx],
+                &inbound_sets[idx],
+                &outbound_sets[idx],
+            )
+        } else if let Some(ref raw) = containers[idx].socket_tables_json {
+            if let Ok(st) = actions::parse_json(raw) {
+                count_with_socket_table_unique_ips(
+                    &st,
+                    &container_ip_sets[idx],
+                    &inbound_sets[idx],
+                    &outbound_sets[idx],
+                )
+            } else {
+                (inbound_sets[idx].len(), outbound_sets[idx].len())
+            }
+        } else {
+            (inbound_sets[idx].len(), outbound_sets[idx].len())
+        };
+        out.push(counts);
+    }
+    out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_container_unique_ips(
+    c: &ContainerSample,
+    conntrack_entries: &[ConntrackEntry],
+) -> (usize, usize) {
+    let container_ips = container_ip_set(c);
+    let mut inbound_ips: HashSet<&str> = HashSet::new();
+    let mut outbound_ips: HashSet<&str> = HashSet::new();
 
     if !container_ips.is_empty() && !conntrack_entries.is_empty() {
         for e in conntrack_entries {
@@ -2516,80 +2770,24 @@ fn compute_container_unique_ips(
                 && is_public_or_non_loopback_ip(src)
                 && !container_ips.contains(src)
             {
-                inbound_ips.insert(src.to_string());
+                inbound_ips.insert(src);
             } else if container_ips.contains(src)
                 && is_public_or_non_loopback_ip(dst)
                 && !container_ips.contains(dst)
             {
-                outbound_ips.insert(dst.to_string());
+                outbound_ips.insert(dst);
             }
         }
     }
 
     if let Some(ref raw) = c.socket_tables_json {
         if let Ok(st) = actions::parse_json(raw) {
-            let mut tcp_listen: HashSet<u64> = HashSet::new();
-            if let Some(arr) = st.get("listening_ports").and_then(|v| v.as_array()) {
-                for v in arr {
-                    if let Some(p) = v.as_u64() {
-                        tcp_listen.insert(p);
-                    }
-                }
-            }
-            let mut udp_listen: HashSet<u64> = HashSet::new();
-            if let Some(arr) = st.get("udp_listening_ports").and_then(|v| v.as_array()) {
-                for v in arr {
-                    if let Some(p) = v.as_u64() {
-                        udp_listen.insert(p);
-                    }
-                }
-            }
-
-            let conntrack_had_inbound = !inbound_ips.is_empty();
-            let conntrack_had_outbound = !outbound_ips.is_empty();
-
-            if let Some(arr) = st.get("tcp_entries").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    let state = entry.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                    if state == "0A" {
-                        continue;
-                    }
-                    let remote_ip = entry.get("remote_ip").and_then(|v| v.as_str()).unwrap_or("");
-                    if !is_public_or_non_loopback_ip(remote_ip) || container_ips.contains(remote_ip)
-                    {
-                        continue;
-                    }
-                    let local_port = entry.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if state == "03" || (local_port > 0 && tcp_listen.contains(&local_port)) {
-                        if !conntrack_had_inbound {
-                            inbound_ips.insert(remote_ip.to_string());
-                        }
-                    } else if !conntrack_had_outbound {
-                        outbound_ips.insert(remote_ip.to_string());
-                    }
-                }
-            }
-            if let Some(arr) = st.get("udp_entries").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    let remote_port = entry.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if remote_port == 0 {
-                        continue;
-                    }
-                    let remote_ip = entry.get("remote_ip").and_then(|v| v.as_str()).unwrap_or("");
-                    if !is_public_or_non_loopback_ip(remote_ip) || container_ips.contains(remote_ip)
-                    {
-                        continue;
-                    }
-                    let local_port = entry.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if local_port > 0 && udp_listen.contains(&local_port) {
-                        if !conntrack_had_inbound {
-                            inbound_ips.insert(remote_ip.to_string());
-                        }
-                    } else if !conntrack_had_outbound {
-                        outbound_ips.insert(remote_ip.to_string());
-                    }
-                }
-            }
+            return count_with_socket_table_unique_ips(
+                &st,
+                &container_ips,
+                &inbound_ips,
+                &outbound_ips,
+            );
         }
     }
 
@@ -2619,6 +2817,7 @@ impl AgentState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn build_container_telemetry_and_alerts_with_guards(
         &mut self,
         config: &Config,
@@ -2631,9 +2830,47 @@ impl AgentState {
         conntrack_entries: &[ConntrackEntry],
         proc_infos: &[ProcInfo],
     ) -> (String, String) {
+        self.build_container_telemetry_and_alerts_with_guards_parsed(
+            config,
+            containers,
+            None,
+            timestamp,
+            metrics_by_key,
+            cpu_guard_status_by_key,
+            mem_guard_status_by_key,
+            io_guard_status_by_key,
+            conntrack_entries,
+            proc_infos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_container_telemetry_and_alerts_with_guards_parsed(
+        &mut self,
+        config: &Config,
+        containers: &[ContainerSample],
+        parsed_containers: Option<&[ParsedContainerSamples]>,
+        timestamp: u64,
+        metrics_by_key: &mut HashMap<String, ContainerMetricsSummary>,
+        cpu_guard_status_by_key: &HashMap<String, String>,
+        mem_guard_status_by_key: &HashMap<String, String>,
+        io_guard_status_by_key: &HashMap<String, String>,
+        conntrack_entries: &[ConntrackEntry],
+        proc_infos: &[ProcInfo],
+    ) -> (String, String) {
         if containers.is_empty() {
             return ("[]".to_string(), "[]".to_string());
         }
+        let owned_parsed;
+        let parsed_slice = match parsed_containers {
+            Some(p) => p,
+            None => {
+                owned_parsed = preparse_containers(containers, None);
+                &owned_parsed
+            }
+        };
+        let unique_ips_by_container =
+            compute_all_container_unique_ips(containers, Some(parsed_slice), conntrack_entries);
         let speedtest_policy = protocol_guard::speedtest::load_policy(None);
         let auto_bh_enabled = std::env::var("SECURITY_UDP_BLACKHOLE_AUTO")
             .map(|v| parse_bool_flag(&v))
@@ -2668,7 +2905,8 @@ impl AgentState {
             }
         }
 
-        for c in containers {
+        for (idx, c) in containers.iter().enumerate() {
+            let parsed_sample = parsed_slice.get(idx);
             let rt = c.runtime.trim().to_ascii_lowercase();
             let supported_rt = matches!(rt.as_str(), "incus" | "podman" | "runman");
             let inst_id = if !c.instance_id.is_empty() {
@@ -2702,17 +2940,22 @@ impl AgentState {
             let abuse_json = abuse_res.to_json();
 
             // 2. vmess_guard & trojan_guard (single-pass /proc batch lookup per container)
-            let scoped_procs = c
+            let scoped_procs: &[abuse_guard::ScopedHostProcess] = c
                 .pid
                 .filter(|&p| p > 1)
                 .and_then(|p| scoped_procs_by_pid.get(&p))
                 .and_then(|r| r.as_ref().ok())
-                .cloned()
-                .unwrap_or_default();
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let (listeners, listener_inventory_complete, _) =
-                extract_live_listeners_and_sockets_with_procs(c, &self.proc_root, &scoped_procs);
+                extract_live_listeners_and_sockets_with_parsed(
+                    c,
+                    &self.proc_root,
+                    scoped_procs,
+                    parsed_sample.and_then(|p| p.socket_tables.as_ref()),
+                );
             let (configured_protocols, process_scan_states, scan_state) =
-                extract_protocol_configs_with_procs(c, &self.proc_root, &scoped_procs);
+                extract_protocol_configs_with_procs(c, &self.proc_root, scoped_procs);
             let ns_epoch = c
                 .pid
                 .filter(|&p| p > 1)
@@ -2904,7 +3147,9 @@ impl AgentState {
             let drops_json = protocol_guard::file_drop::sensitive_file_events_to_json(&drops);
 
             // 5. microburst
-            let (rx_bytes, tx_bytes, rx_packets, tx_packets) = extract_net_counters(c);
+            let (rx_bytes, tx_bytes, rx_packets, tx_packets) = extract_net_counters_from_val(
+                parsed_sample.and_then(|p| p.pid_metrics.as_ref()),
+            );
             let mb = self.microburst.detect_microburst(
                 &rt,
                 &c.name,
@@ -2961,10 +3206,8 @@ impl AgentState {
                         }
                     }
                 } else if auto_bh_enabled {
-                    let udp_conns = c
-                        .socket_tables_json
-                        .as_deref()
-                        .and_then(|s| actions::parse_json(s).ok())
+                    let udp_conns = parsed_sample
+                        .and_then(|p| p.socket_tables.as_ref())
                         .and_then(|v| v.get("udp_sockets").and_then(|u| u.as_u64()))
                         .unwrap_or(0) as usize;
                     if let Some(reason) = evaluate_udp_flood_candidate(&mb, 0.0, udp_conns) {
@@ -3145,8 +3388,10 @@ impl AgentState {
                     m.top_cpu_command = top.command.clone();
                 }
             }
-            let (inbound_unique_ips, outbound_unique_ips) =
-                compute_container_unique_ips(c, conntrack_entries);
+            let (inbound_unique_ips, outbound_unique_ips) = unique_ips_by_container
+                .get(idx)
+                .copied()
+                .unwrap_or((0, 0));
 
             let cpu_guard_field = cpu_guard_status_by_key
                 .get(&guard_key)
@@ -4171,7 +4416,7 @@ pub fn collect_access_log_stats(
     let mut ip_4xx_counts: HashMap<String, u64> = HashMap::new();
     let mut scanner_ip_counts: HashMap<String, u64> = HashMap::new();
     let mut suspicious_paths_seen: BTreeSet<String> = BTreeSet::new();
-    let mut tail_lines: Vec<String> = Vec::new();
+    let mut tail_lines: VecDeque<String> = VecDeque::new();
     let cap_bytes = max_bytes.max(MIN_ACCESS_LOG_MAX_BYTES) as u64;
 
     for path in expanded_paths {
@@ -4228,9 +4473,9 @@ pub fn collect_access_log_stats(
                 Ok(0) => break,
                 Ok(_) => {
                     if tail_lines.len() >= 20_000 {
-                        tail_lines.remove(0);
+                        tail_lines.pop_front();
                     }
-                    tail_lines.push(line.clone());
+                    tail_lines.push_back(line.clone());
                 }
                 Err(_) => break,
             }
@@ -4849,6 +5094,51 @@ pub(crate) fn container_guard_key(container: &ContainerSample) -> String {
     }
 }
 
+struct ParsedContainerSamples {
+    cgroup: Option<actions::JsonValue>,
+    pid_metrics: Option<actions::JsonValue>,
+    socket_tables: Option<actions::JsonValue>,
+    cgroup_boundary: Option<PathBuf>,
+}
+
+fn preparse_containers(
+    containers: &[ContainerSample],
+    psi_roots: Option<(&Path, &Path)>,
+) -> Vec<ParsedContainerSamples> {
+    let canon_root = psi_roots.and_then(|(_, cg_root)| fs::canonicalize(cg_root).ok());
+    containers
+        .iter()
+        .map(|c| {
+            let cgroup = c
+                .cgroup_metrics_json
+                .as_deref()
+                .and_then(|s| actions::parse_json(s).ok());
+            let pid_metrics = c
+                .pid_metrics_json
+                .as_deref()
+                .and_then(|s| actions::parse_json(s).ok());
+            let socket_tables = c
+                .socket_tables_json
+                .as_deref()
+                .and_then(|s| actions::parse_json(s).ok());
+            let cgroup_boundary = match (psi_roots, canon_root.as_deref()) {
+                (Some((proc_root, cg_root)), Some(canon)) => {
+                    cpu_guard_exec::resolve_container_cgroup_for_sample(
+                        proc_root, cg_root, canon, c,
+                    )
+                }
+                _ => None,
+            };
+            ParsedContainerSamples {
+                cgroup,
+                pid_metrics,
+                socket_tables,
+                cgroup_boundary,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn extract_container_guard_samples(
     containers: &[ContainerSample],
@@ -4875,6 +5165,7 @@ fn extract_container_guard_samples_with_cpu_delta(
     (mem_samples, cpu_samples)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_container_guard_samples_and_metrics(
     prev_container_cpu: &mut HashMap<String, (u64, u64)>,
     containers: &[ContainerSample],
@@ -4886,31 +5177,45 @@ fn extract_container_guard_samples_and_metrics(
     Vec<CpuContainerSample>,
     HashMap<String, ContainerMetricsSummary>,
 ) {
+    let parsed = preparse_containers(containers, psi_roots);
+    extract_container_guard_samples_and_metrics_parsed(
+        prev_container_cpu,
+        containers,
+        &parsed,
+        timestamp,
+        logical_cpus,
+    )
+}
+
+fn extract_container_guard_samples_and_metrics_parsed(
+    prev_container_cpu: &mut HashMap<String, (u64, u64)>,
+    containers: &[ContainerSample],
+    parsed_containers: &[ParsedContainerSamples],
+    timestamp: u64,
+    logical_cpus: u32,
+) -> (
+    Vec<MemoryContainerSample>,
+    Vec<CpuContainerSample>,
+    HashMap<String, ContainerMetricsSummary>,
+) {
     let default_cpus = logical_cpus.max(1) as f64;
     let mut mem_samples = Vec::new();
     let mut cpu_samples = Vec::new();
     let mut metrics_by_key = HashMap::with_capacity(containers.len());
     let mut next_cpu: HashMap<String, (u64, u64)> = HashMap::with_capacity(containers.len());
 
-    for c in containers {
+    for (idx, c) in containers.iter().enumerate() {
         let key = container_guard_key(c);
         if key.is_empty() {
             continue;
         }
-        let cg_val = c
-            .cgroup_metrics_json
-            .as_deref()
-            .and_then(|s| actions::parse_json(s).ok());
-        let pm_val = c
-            .pid_metrics_json
-            .as_deref()
-            .and_then(|s| actions::parse_json(s).ok());
-        let st_val = c
-            .socket_tables_json
-            .as_deref()
-            .and_then(|s| actions::parse_json(s).ok());
+        let parsed = parsed_containers.get(idx);
+        let cg_val = parsed.and_then(|p| p.cgroup.as_ref());
+        let pm_val = parsed.and_then(|p| p.pid_metrics.as_ref());
+        let st_val = parsed.and_then(|p| p.socket_tables.as_ref());
+        let boundary = parsed.and_then(|p| p.cgroup_boundary.as_deref());
 
-        let cg_mem = cg_val.as_ref().and_then(|v| v.get("memory"));
+        let cg_mem = cg_val.and_then(|v| v.get("memory"));
         let cg_current = cg_mem
             .and_then(|m| m.get("current_bytes").or_else(|| m.get("current")))
             .and_then(|v| v.as_u64());
@@ -4918,7 +5223,6 @@ fn extract_container_guard_samples_and_metrics(
             .and_then(|m| m.get("max_bytes").or_else(|| m.get("max")))
             .and_then(|v| v.as_u64());
         let pm_mem = pm_val
-            .as_ref()
             .and_then(|v| v.get("mem_bytes"))
             .and_then(|v| v.as_u64());
 
@@ -4931,10 +5235,10 @@ fn extract_container_guard_samples_and_metrics(
         };
 
         if let Some(current_bytes) = cg_current.or(pm_mem) {
-            let (original_high_bytes, container_psi) = match psi_roots {
-                Some((proc_root, cgroup_root)) => (
-                    resource_guard_exec::read_container_memory_high(proc_root, cgroup_root, c),
-                    resource_guard_exec::read_container_memory_psi(proc_root, cgroup_root, c),
+            let (original_high_bytes, container_psi) = match boundary {
+                Some(b) => (
+                    resource_guard_exec::read_memory_high_from_boundary(b),
+                    resource_guard_exec::read_memory_psi_from_boundary(b),
                 ),
                 None => (None, PsiSample::default()),
             };
@@ -4948,10 +5252,9 @@ fn extract_container_guard_samples_and_metrics(
         }
 
         let quota_cpus = cg_val
-            .as_ref()
             .and_then(|v| v.get("quota_cpus").and_then(|q| q.as_f64()))
             .or_else(|| {
-                let cpu_max = cg_val.as_ref()?.get("cpu_max")?;
+                let cpu_max = cg_val?.get("cpu_max")?;
                 let quota = cpu_max.get("quota_usec")?.as_u64()?;
                 let period = cpu_max.get("period_usec")?.as_u64()?;
                 if quota > 0 && period > 0 {
@@ -4963,7 +5266,6 @@ fn extract_container_guard_samples_and_metrics(
             .filter(|q| q.is_finite() && *q > 0.0);
 
         let usage_usec = cg_val
-            .as_ref()
             .and_then(|v| v.get("cpu_stat").or_else(|| v.get("cpu")))
             .and_then(|s| s.get("usage_usec"))
             .and_then(|u| u.as_u64());
@@ -4980,25 +5282,12 @@ fn extract_container_guard_samples_and_metrics(
         });
 
         let cpu_percent = delta_cpu_percent
-            .or_else(|| {
-                pm_val
-                    .as_ref()
-                    .and_then(|v| v.get("cpu_percent"))
-                    .and_then(|v| v.as_f64())
-            })
-            .or_else(|| {
-                cg_val
-                    .as_ref()
-                    .and_then(|v| v.get("cpu_percent"))
-                    .and_then(|v| v.as_f64())
-            });
+            .or_else(|| pm_val.and_then(|v| v.get("cpu_percent")).and_then(|v| v.as_f64()))
+            .or_else(|| cg_val.and_then(|v| v.get("cpu_percent")).and_then(|v| v.as_f64()));
 
         let effective_cpus = quota_cpus.unwrap_or(default_cpus);
-        let cgroup_cpu_psi = psi_roots.and_then(|(proc_root, cgroup_root)| {
-            cpu_guard_exec::read_container_cpu_psi_avg10(proc_root, cgroup_root, c)
-        });
+        let cgroup_cpu_psi = boundary.and_then(cpu_guard_exec::read_cpu_psi_avg10_from_boundary);
         let conn_count = st_val
-            .as_ref()
             .map(|st| {
                 st.get("tcp_established").and_then(|v| v.as_u64()).unwrap_or(0)
                     + st.get("tcp_time_wait").and_then(|v| v.as_u64()).unwrap_or(0)
@@ -5036,15 +5325,21 @@ pub fn aggregate_socket_abuse_from_containers(
     containers: &[ContainerSample],
     evaluated_at: u64,
 ) -> SocketAbuseInput {
+    let parsed = preparse_containers(containers, None);
+    aggregate_socket_abuse_from_parsed(containers, &parsed, evaluated_at)
+}
+
+fn aggregate_socket_abuse_from_parsed(
+    containers: &[ContainerSample],
+    parsed_containers: &[ParsedContainerSamples],
+    evaluated_at: u64,
+) -> SocketAbuseInput {
     let mut input = SocketAbuseInput {
         evaluated_at,
         ..SocketAbuseInput::default()
     };
-    for c in containers {
-        let Some(ref raw) = c.socket_tables_json else {
-            continue;
-        };
-        let Ok(st) = actions::parse_json(raw) else {
+    for (idx, _c) in containers.iter().enumerate() {
+        let Some(st) = parsed_containers.get(idx).and_then(|p| p.socket_tables.as_ref()) else {
             continue;
         };
         let est = st
@@ -5439,16 +5734,23 @@ impl AgentState {
         let host_io_psi = read_psi_sample(&self.proc_root.join("pressure").join("io"))
             .effective_avg();
         let containers = discover_and_sample_containers_lightweight(&config.container_runtimes);
-        let (mem_samples, cpu_samples, _) = extract_container_guard_samples_and_metrics(
+        let parsed_containers =
+            preparse_containers(&containers, Some((&self.proc_root, &self.cgroup_root)));
+        let (mem_samples, cpu_samples, _) = extract_container_guard_samples_and_metrics_parsed(
             &mut self.prev_container_cpu,
             &containers,
+            &parsed_containers,
             timestamp,
             host_cpu_sample.logical_cpus,
-            Some((&self.proc_root, &self.cgroup_root)),
         );
         let host_devices = self.sample_host_disks(dt);
-        let io_samples = self.extract_container_io_samples(&containers, dt);
-        let _ = self.compute_container_net_rates(&containers, dt);
+        let io_samples =
+            self.extract_container_io_samples_parsed(&containers, &parsed_containers, dt);
+        let _ = self.compute_container_net_rates_with_per_container_parsed(
+            &containers,
+            &parsed_containers,
+            dt,
+        );
         self.last_containers = containers.clone();
 
         let allow_new_limits = config.security_monitor_enabled;

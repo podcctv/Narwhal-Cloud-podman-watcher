@@ -146,14 +146,28 @@ export const ContainerResourceLimitControls: React.FC<ContainerResourceLimitCont
 
   const cpuRef = useRef<HTMLInputElement>(null);
   const bwUpRef = useRef<HTMLInputElement>(null);
+  const loadSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const loadPolicies = async () => {
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [resData, bwData] = await Promise.all([
         api.getHostResourceLimits(identity.host_id),
         api.getManualBandwidthLimits(identity.host_id),
       ]);
+      if (!isMountedRef.current || reqSeq !== loadSeqRef.current) return;
       setResContext(resData);
       setBwContext(bwData);
 
@@ -197,9 +211,12 @@ export const ContainerResourceLimitControls: React.FC<ContainerResourceLimitCont
       setBwTouched({});
       setBwSubmitted(false);
     } catch (error: any) {
-      onToast('error', `读取主动限额配置失败：${error?.message || error}`);
+      if (!isMountedRef.current || reqSeq !== loadSeqRef.current) return;
+      onToastRef.current('error', `读取主动限额配置失败：${error?.message || error}`);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 

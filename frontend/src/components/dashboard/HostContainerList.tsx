@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -35,7 +35,7 @@ import { HostDiskPressure, hostDiskPressure } from './HostDiskPressure';
 import { AdmissionStatus } from '../container/AdmissionStatus';
 import { HostBandwidthPanel } from './HostBandwidthPanel';
 import { HostReachabilityBadge } from './HostReachabilityBadge';
-import { ContainerStateBadges, hasContainerResourceOrProtectionActivity, hasContainerProtocolGuard, hasContainerResourceAlert, hasContainerResourceGuardFailure, hasContainerProtocolGuardNeedsReview } from './ContainerStateBadges';
+import { ContainerStateBadges, getActiveAlertsForContainer, hasContainerResourceOrProtectionActivity, hasContainerProtocolGuard, hasContainerResourceAlert, hasContainerResourceGuardFailure, hasContainerProtocolGuardNeedsReview } from './ContainerStateBadges';
 import { isCurrentContainerInventoryItem } from '../../utils/containerFreshness';
 
 export type HostQuickNavigateTarget = 'cleanup' | 'firewall' | 'bandwidth' | 'telemetry';
@@ -77,6 +77,7 @@ const matchesContainerFilters = (
   filterState: FilterState,
   searchQuery: string,
   activeAlerts: SecurityAlert[],
+  riskOverride?: ContainerRiskInfo,
 ) => {
   const query = searchQuery.trim().toLocaleLowerCase();
   if (query) {
@@ -85,7 +86,7 @@ const matchesContainerFilters = (
       .filter(Boolean).join(' ').toLocaleLowerCase();
     if (!searchable.includes(query)) return false;
   }
-  const risk = evaluateContainerRisk(container, activeAlerts);
+  const risk = riskOverride ?? evaluateContainerRisk(container, activeAlerts);
   switch (filterState) {
     case 'stale': return Boolean(container.alerts?.stale || container.alerts?.host_stale);
     case 'risk': return risk.hasRisk;
@@ -116,15 +117,8 @@ export function evaluateContainerRisk(
   const reasons: string[] = [];
   let sortWeight = 0;
 
-  // 1. Check matching active security alerts from backend
-  const matchingAlerts = activeAlerts.filter(
-    (a) =>
-      a.host_id === container.host_id &&
-      a.runtime === container.runtime &&
-      a.container_name === container.container_name &&
-      (a.project || '') === (container.project || '') &&
-      a.status === 'active'
-  );
+  // 1. Check matching active security alerts from backend (O(1) WeakMap lookup)
+  const matchingAlerts = getActiveAlertsForContainer(container, activeAlerts);
 
   const isActionable = hasRemediationEvidence;
   const actionableAlert = matchingAlerts.find(isActionable) || null;
@@ -213,7 +207,7 @@ export function evaluateContainerRisk(
   };
 }
 
-export const HostContainerList: React.FC<HostContainerListProps> = ({
+export const HostContainerList: React.FC<HostContainerListProps> = React.memo(({
   containers,
   staleSnapshots,
   serverVersion,
@@ -287,6 +281,23 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
     [currentHostIds, staleContainers]
   );
 
+  const handleQuickDisposition = useCallback((
+    target: ContainerIdentity,
+    decision: 'deny' | 'allow_silent'
+  ) => {
+    setPendingDisposition({ target, decision });
+  }, []);
+
+  const riskByContainer = useMemo(() => {
+    const map = new WeakMap<ContainerItem, ContainerRiskInfo>();
+    for (const c of liveContainers) {
+      map.set(c, evaluateContainerRisk(c, activeAlerts));
+    }
+    return map;
+  }, [liveContainers, activeAlerts]);
+
+  const getRisk = (c: ContainerItem) => riskByContainer.get(c) ?? evaluateContainerRisk(c, activeAlerts);
+
   // Global counts for filter pills
   const counts = useMemo(() => {
     let risk = 0;
@@ -297,7 +308,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
     let healthy = 0;
 
     liveContainers.forEach((c) => {
-      const r = evaluateContainerRisk(c, activeAlerts);
+      const r = riskByContainer.get(c) ?? evaluateContainerRisk(c, activeAlerts);
       const hasResourceOrProtection = hasContainerResourceOrProtectionActivity(c, activeAlerts);
       if (r.hasRisk) risk++;
       if (hasResourceOrProtection) protection++;
@@ -317,7 +328,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
       stale: hostsNeedingFreshnessReview.size,
       healthy,
     };
-  }, [liveContainers, staleContainers.length, hostsNeedingFreshnessReview, activeAlerts]);
+  }, [liveContainers, staleContainers.length, hostsNeedingFreshnessReview, activeAlerts, riskByContainer]);
 
   const hostMap = useMemo(() => {
     const map: Record<string, ContainerItem[]> = {};
@@ -340,25 +351,47 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
 
   // Sort hosts: hosts with higher risk come first
   const hostIds = useMemo(() => {
+    const maxWeightForHost = (items: ContainerItem[]) => {
+      let max = 0;
+      for (const c of items) {
+        const w = (riskByContainer.get(c) ?? evaluateContainerRisk(c, activeAlerts)).sortWeight;
+        if (w > max) max = w;
+      }
+      return max;
+    };
     return Object.keys(hostMap).sort((a, b) => {
-      const maxA = Math.max(0, ...hostMap[a].map((c) => evaluateContainerRisk(c, activeAlerts).sortWeight));
-      const maxB = Math.max(0, ...hostMap[b].map((c) => evaluateContainerRisk(c, activeAlerts).sortWeight));
+      const maxA = maxWeightForHost(hostMap[a]);
+      const maxB = maxWeightForHost(hostMap[b]);
       if (maxA !== maxB) {
         return maxB - maxA;
       }
       return a.localeCompare(b);
     });
-  }, [hostMap, activeAlerts]);
+  }, [hostMap, activeAlerts, riskByContainer]);
 
   const matchingHostIds = useMemo(() => hostIds.filter((hostId) =>
     (hostMap[hostId] || []).some((container) =>
-      matchesContainerFilters(container, filterState, searchQuery, activeAlerts))),
-  [hostIds, hostMap, filterState, searchQuery, activeAlerts]);
+      matchesContainerFilters(
+        container,
+        filterState,
+        searchQuery,
+        activeAlerts,
+        riskByContainer.get(container)
+      ))),
+  [hostIds, hostMap, filterState, searchQuery, activeAlerts, riskByContainer]);
 
   const offlineHostIds = useMemo(
     () => Object.keys(offlineHostMap).sort((a, b) => {
-      const lastSeenA = Math.max(...offlineHostMap[a].map((item) => Number(item.host_last_seen || item.timestamp || 0)));
-      const lastSeenB = Math.max(...offlineHostMap[b].map((item) => Number(item.host_last_seen || item.timestamp || 0)));
+      let lastSeenA = 0;
+      for (const item of offlineHostMap[a]) {
+        const ts = Number(item.host_last_seen || item.timestamp || 0);
+        if (ts > lastSeenA) lastSeenA = ts;
+      }
+      let lastSeenB = 0;
+      for (const item of offlineHostMap[b]) {
+        const ts = Number(item.host_last_seen || item.timestamp || 0);
+        if (ts > lastSeenB) lastSeenB = ts;
+      }
       return lastSeenB - lastSeenA || a.localeCompare(b);
     }),
     [offlineHostMap]
@@ -388,7 +421,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
   // Keep expandedHosts in sync with new hosts
   useEffect(() => {
     const priorityRiskHosts = new Set(hostIds.filter((hostId) =>
-      (hostMap[hostId] || []).some((container) => evaluateContainerRisk(container, activeAlerts).hasRisk))
+      (hostMap[hostId] || []).some((container) => (riskByContainer.get(container) ?? evaluateContainerRisk(container, activeAlerts)).hasRisk))
       .slice(0, 3));
     setExpandedHosts((prev) => {
       let changed = false;
@@ -401,7 +434,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
       });
       return changed ? next : prev;
     });
-  }, [hostIds, hostMap, activeAlerts]);
+  }, [hostIds, hostMap, activeAlerts, riskByContainer]);
 
   useEffect(() => {
     if (!searchQuery.trim()) return;
@@ -504,7 +537,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
           // Host aggregated metrics
           const totalContainersOnHost = hostContainers.length;
           const hostRiskyContainers = hostContainers.filter(
-            (c) => evaluateContainerRisk(c, activeAlerts).hasRisk
+            (c) => getRisk(c).hasRisk
           );
           const hostRiskyCount = hostRiskyContainers.length;
 
@@ -524,12 +557,12 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
 
           // Filter containers according to filterState and searchQuery
           const filteredContainers = hostContainers.filter((container) =>
-            matchesContainerFilters(container, filterState, searchQuery, activeAlerts));
+            matchesContainerFilters(container, filterState, searchQuery, activeAlerts, getRisk(container)));
 
           // Sort filtered containers: risky first
           filteredContainers.sort((a, b) => {
-            const riskA = evaluateContainerRisk(a, activeAlerts);
-            const riskB = evaluateContainerRisk(b, activeAlerts);
+            const riskA = getRisk(a);
+            const riskB = getRisk(b);
             if (riskA.sortWeight !== riskB.sortWeight) {
               return riskB.sortWeight - riskA.sortWeight;
             }
@@ -754,7 +787,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
                   ) : viewMode === 'grid' ? (
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5">
                       {filteredContainers.map((c) => {
-                        const risk = evaluateContainerRisk(c, activeAlerts);
+                        const risk = getRisk(c);
                         const key = `${c.host_id}-${c.runtime}-${c.project || ''}-${c.container_name}`;
                         return (
                           <ContainerCardCompact
@@ -763,9 +796,7 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
                             risk={risk}
                             activeAlerts={activeAlerts}
                             onSelect={onSelectContainer}
-                            onQuickDisposition={(target, decision) =>
-                              setPendingDisposition({ target, decision })
-                            }
+                            onQuickDisposition={handleQuickDisposition}
                             isSubmitting={submittingKey === key}
                           />
                         );
@@ -776,15 +807,13 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
                       containers={filteredContainers}
                       activeAlerts={activeAlerts}
                       onSelect={onSelectContainer}
-                      onQuickDisposition={(target, decision) =>
-                        setPendingDisposition({ target, decision })
-                      }
+                      onQuickDisposition={handleQuickDisposition}
                       isSubmitting={Boolean(submittingKey)}
                     />
                   ) : (
                     <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 lg:grid-cols-3">
                       {filteredContainers.map((c) => {
-                        const risk = evaluateContainerRisk(c, activeAlerts);
+                        const risk = getRisk(c);
                         const isStale = Boolean(c.alerts?.stale);
                         const hasResourceAlert = hasContainerResourceAlert(c);
                         const hasProtectionState = hasContainerResourceOrProtectionActivity(c, activeAlerts) || hasContainerProtocolGuard(c);
@@ -1179,4 +1208,4 @@ export const HostContainerList: React.FC<HostContainerListProps> = ({
       />
     </section>
   );
-};
+});

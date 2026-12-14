@@ -242,10 +242,36 @@ def attach(app, db, database_path, storage, cleanup, version, admin_name):
             now = int(time.time())
             month = int(ops.datetime.fromtimestamp(now, ops.TZ).replace(day=1,hour=0,minute=0,second=0,microsecond=0).timestamp())
             today = int((now+28800)//86400)*86400-28800
+            entities = [item["entity"] for item in items]
+            policy_map = ops.policies_for_entities(conn, entities)
+            empty_rollup = {"rx": 0, "tx": 0, "covered": 0, "gaps": 0, "estimated": 0}
+            month_map = {}
+            today_map = {}
+            if entities:
+                min_cutoff = min(month, today)
+                for r in conn.execute(
+                    "SELECT entity,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN rx ELSE 0 END),0) AS m_rx,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN tx ELSE 0 END),0) AS m_tx,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN covered ELSE 0 END),0) AS m_covered,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN gaps ELSE 0 END),0) AS m_gaps,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN estimated ELSE 0 END),0) AS m_estimated,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN rx ELSE 0 END),0) AS t_rx,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN tx ELSE 0 END),0) AS t_tx,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN covered ELSE 0 END),0) AS t_covered,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN gaps ELSE 0 END),0) AS t_gaps,"
+                    "COALESCE(SUM(CASE WHEN bucket>=? THEN estimated ELSE 0 END),0) AS t_estimated "
+                    "FROM ops_rollups WHERE period='day' AND bucket>=? GROUP BY entity",
+                    (month, month, month, month, month, today, today, today, today, today, min_cutoff),
+                ).fetchall():
+                    ent = r["entity"]
+                    month_map[ent] = {"rx": r["m_rx"], "tx": r["m_tx"], "covered": r["m_covered"], "gaps": r["m_gaps"], "estimated": r["m_estimated"]}
+                    today_map[ent] = {"rx": r["t_rx"], "tx": r["t_tx"], "covered": r["t_covered"], "gaps": r["t_gaps"], "estimated": r["t_estimated"]}
             for item in items:
-                item["policy"] = ops.policy(conn, item["entity"])
-                for label, cutoff in (("month", month), ("today", today)):
-                    item[label] = dict(conn.execute("SELECT COALESCE(SUM(rx),0) AS rx,COALESCE(SUM(tx),0) AS tx,COALESCE(SUM(covered),0) AS covered,COALESCE(SUM(gaps),0) AS gaps,COALESCE(SUM(estimated),0) AS estimated FROM ops_rollups WHERE entity=? AND period='day' AND bucket>=?", (item["entity"], cutoff)).fetchone())
+                ent = item["entity"]
+                item["policy"] = policy_map[ent]
+                item["month"] = dict(month_map.get(ent, empty_rollup))
+                item["today"] = dict(today_map.get(ent, empty_rollup))
                 item["data"].pop("baseline", None)
             return {"items": items, "buckets": rows(conn, "SELECT entity,bucket,rx,tx,covered,gaps,estimated,samples,cpu_sum/MAX(samples,1) AS cpu_avg,mem_sum/MAX(samples,1) AS mem_avg,peak_connections FROM ops_rollups WHERE period=? AND bucket>=? AND (?='' OR entity=?) ORDER BY bucket DESC LIMIT 2000", (period, now-max(1,min(400,days))*86400,entity,entity)), "timezone": "Asia/Shanghai"}
         finally:
@@ -876,19 +902,44 @@ def attach(app, db, database_path, storage, cleanup, version, admin_name):
                         "SELECT host_id,runtime,project,container_name,reason FROM buyer_mapping_issues"
                     )
                 }
+            report_payloads = {}
+            notes_by_key = {}
+            if current:
+                unique_targets = list({
+                    (item["host_id"], item["runtime"], item["project"], item["container_name"])
+                    for item in current
+                })
+                for idx in range(0, len(unique_targets), 150):
+                    chunk = unique_targets[idx:idx + 150]
+                    values_sql = ",".join("(?,?,?,?)" for _ in chunk)
+                    flat_params = [val for tgt in chunk for val in tgt]
+                    for r in conn.execute(
+                        f"WITH targets(h,r,p,c) AS (VALUES {values_sql}) "
+                        "SELECT t.h, t.r, t.p, t.c, "
+                        "(SELECT rep.payload_json FROM reports rep "
+                        " WHERE rep.host_id=t.h AND rep.runtime=t.r AND rep.project=t.p AND rep.container_name=t.c "
+                        " ORDER BY rep.ts DESC, rep.id DESC LIMIT 1) AS payload_json "
+                        "FROM targets t",
+                        flat_params,
+                    ).fetchall():
+                        report_payloads[(r["h"], r["r"], r["p"], r["c"])] = r["payload_json"]
+                host_ids = sorted({item["host_id"] for item in current})
+                for idx in range(0, len(host_ids), 400):
+                    chunk = host_ids[idx:idx + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for n in conn.execute(
+                        f"SELECT host_id,runtime,project,container_name,container_id,user_email,user_note,updated_at "
+                        f"FROM container_user_notes WHERE host_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall():
+                        notes_by_key[(n["host_id"], n["runtime"], n["project"], n["container_name"], n["container_id"])] = n
             for item in current:
                 item["listeners"] = ops.loads(item.pop("inventory_json", "[]"), [])
                 item["coverage"] = item.pop("inventory_state", "unavailable")
-                report = conn.execute(
-                    "SELECT payload_json FROM reports WHERE host_id=? AND runtime=? AND project=? AND container_name=? ORDER BY ts DESC,id DESC LIMIT 1",
-                    (item["host_id"], item["runtime"], item["project"], item["container_name"]),
-                ).fetchone()
-                payload = ops.loads(report[0] if report else "{}")
+                raw_payload = report_payloads.get((item["host_id"], item["runtime"], item["project"], item["container_name"]))
+                payload = ops.loads(raw_payload if raw_payload else "{}")
                 container_id = str(payload.get("id") or "")[:200]
-                owner = conn.execute(
-                    "SELECT user_email,user_note,updated_at FROM container_user_notes WHERE host_id=? AND runtime=? AND project=? AND container_name=? AND container_id=?",
-                    (item["host_id"], item["runtime"], item["project"], item["container_name"], container_id),
-                ).fetchone() if container_id else None
+                owner = notes_by_key.get((item["host_id"], item["runtime"], item["project"], item["container_name"], container_id)) if container_id else None
                 item["container_id"] = container_id
                 manual_email = str(owner["user_email"] or "") if can_view_owner and owner else ""
                 uuid_name = buyer_mapping.identifier(item["container_name"]) if "replacement" not in container_id.lower() else ""
@@ -927,9 +978,21 @@ def attach(app, db, database_path, storage, cleanup, version, admin_name):
         conn = db()
         try:
             items = rows(conn, "SELECT * FROM ops_alert_replays ORDER BY created_at DESC,id DESC LIMIT 50")
+            feedback_by_replay = {}
+            replay_ids = [item["id"] for item in items if item.get("id") is not None]
+            if replay_ids:
+                placeholders = ",".join("?" for _ in replay_ids)
+                for fb in rows(
+                    conn,
+                    f"SELECT id,replay_id,source_ip,category,note,requested_by,created_at FROM ops_alert_feedback WHERE replay_id IN ({placeholders}) ORDER BY id DESC",
+                    replay_ids,
+                ):
+                    bucket = feedback_by_replay.setdefault(fb["replay_id"], [])
+                    if len(bucket) < 50:
+                        bucket.append(fb)
             for item in items:
                 item["assessment"] = ops.loads(item.pop("assessment_json", "{}"), {})
-                item["feedback"] = rows(conn, "SELECT id,replay_id,source_ip,category,note,requested_by,created_at FROM ops_alert_feedback WHERE replay_id=? ORDER BY id DESC LIMIT 50", (item["id"],))
+                item["feedback"] = feedback_by_replay.get(item["id"], [])
             return {"items": items, "feedback_categories": ["likely_external_scan", "legitimate_business", "false_positive", "confirmed_abuse", "insufficient_evidence"], "enforcement_effect": "none"}
         finally:
             conn.close()
@@ -1254,24 +1317,52 @@ def attach(app, db, database_path, storage, cleanup, version, admin_name):
         try:
             now = int(time.time())
             nodes = rows(conn,"SELECT host_id,node_id,agent_version,last_seen FROM hosts ORDER BY host_id LIMIT 500")
+            ops_hosts_map = {}
+            latest_upgrade_actions = {}
+            if nodes:
+                for oh in conn.execute("SELECT host_id,node,ts,payload FROM ops_hosts").fetchall():
+                    ops_hosts_map[(oh["host_id"], oh["node"])] = oh
+                for act in rows(
+                    conn,
+                    "SELECT id,host_id,action_type,status,result_message,updated_at,attempts FROM ("
+                    "SELECT id,host_id,action_type,status,result_message,updated_at,attempts,"
+                    "ROW_NUMBER() OVER (PARTITION BY host_id ORDER BY id DESC) AS rn "
+                    "FROM security_actions WHERE action_type IN ('managed_upgrade','managed_rollback')"
+                    ") WHERE rn=1",
+                ):
+                    hid = act.pop("host_id")
+                    latest_upgrade_actions[hid] = act
             for item in nodes:
-                report = conn.execute("SELECT ts,payload FROM ops_hosts WHERE host_id=? AND node=?", (item["host_id"], item["node_id"])).fetchone()
+                report = ops_hosts_map.get((item["host_id"], item["node_id"]))
                 item["last_report_at"] = int(report["ts"] or 0) if report else 0
                 item["report_stale"] = not report or now - int(report["ts"] or 0) > 900
                 op_data = ops.loads(report["payload"] if report else "{}")
                 item["managed_upgrade"] = bool(op_data.get("managed_upgrade"))
-                action = conn.execute("SELECT id,action_type,status,result_message,updated_at,attempts FROM security_actions WHERE host_id=? AND action_type IN ('managed_upgrade','managed_rollback') ORDER BY id DESC LIMIT 1", (item["host_id"],)).fetchone()
-                item["latest_update"] = dict(action) if action else None
+                item["latest_update"] = latest_upgrade_actions.get(item["host_id"])
             progress = rows(conn,"SELECT n.*,u.version,u.revision,u.status AS campaign_status,u.payload AS campaign_payload FROM ops_upgrade_nodes n JOIN ops_upgrades u ON u.id=n.campaign ORDER BY n.campaign DESC LIMIT 500")
+            hosts_by_id = {n["host_id"]: n for n in nodes}
+            missing_host_ids = sorted({item["host_id"] for item in progress if item["host_id"] not in hosts_by_id})
+            for idx in range(0, len(missing_host_ids), 400):
+                chunk = missing_host_ids[idx:idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for hrow in rows(conn, f"SELECT host_id,agent_version,last_seen FROM hosts WHERE host_id IN ({placeholders})", chunk):
+                    hosts_by_id[hrow["host_id"]] = hrow
+            action_ids = sorted({int(item["action_id"]) for item in progress if item.get("action_id")})
+            actions_by_id = {}
+            for idx in range(0, len(action_ids), 400):
+                chunk = action_ids[idx:idx + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for act in rows(conn, f"SELECT id,action_type,status,result_message,updated_at,attempts FROM security_actions WHERE id IN ({placeholders})", chunk):
+                    aid = act.pop("id")
+                    actions_by_id[aid] = act
             for item in progress:
-                current = conn.execute("SELECT agent_version,last_seen FROM hosts WHERE host_id=?", (item["host_id"],)).fetchone()
+                current = hosts_by_id.get(item["host_id"])
                 item["target_version"] = str(item.get("version") or "unknown")
                 item["actual_version"] = str(current["agent_version"] or "unknown") if current else "unknown"
                 item["node_last_seen"] = int(current["last_seen"] or 0) if current else 0
                 item["node_online"] = bool(current and 0 <= now - int(current["last_seen"] or 0) <= 900)
                 item["version_matches_target"] = item["actual_version"] == item["target_version"]
-                action = conn.execute("SELECT action_type,status,result_message,updated_at,attempts FROM security_actions WHERE id=?", (item.get("action_id"),)).fetchone() if item.get("action_id") else None
-                item["action"] = dict(action) if action else None
+                item["action"] = actions_by_id.get(int(item["action_id"])) if item.get("action_id") else None
                 metadata = ops.loads(item.pop("campaign_payload", "{}"))
                 if not isinstance(metadata, dict):
                     metadata = {}

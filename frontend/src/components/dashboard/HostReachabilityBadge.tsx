@@ -36,7 +36,55 @@ function getVerdictTextColor(verdict: string): string {
   return 'text-[#31485e]';
 }
 
-export const HostReachabilityBadge: React.FC<HostReachabilityBadgeProps> = ({
+interface HostReachabilityCacheEntry {
+  ts: number;
+  item: any;
+  summary: ReachCheckSummary;
+  testedPort: number;
+  isDualStack: boolean;
+  statsV6: any;
+}
+
+const HOST_REACH_CACHE_TTL_MS = 60_000;
+const hostReachCache = new Map<string, HostReachabilityCacheEntry>();
+const hostReachInFlight = new Map<string, Promise<any>>();
+
+function buildHostReachEntry(item: any): HostReachabilityCacheEntry {
+  return {
+    ts: Date.now(),
+    item,
+    testedPort: item.port || 0,
+    isDualStack: Boolean(item.is_dual_stack),
+    statsV6: item.stats_v6 || null,
+    summary: {
+      target: item.target,
+      port: item.port || 0,
+      protocol: item.protocol || 'TCP',
+      verdict: item.verdict,
+      verdictLabel: item.verdict_label,
+      verdictDescription: item.verdict_desc || item.verdict_description || '',
+      stats: {
+        total: item.stats?.total || 18,
+        success: item.stats?.success ?? item.stats?.ok ?? 0,
+        failed: item.stats?.failed ?? ((item.stats?.total || 18) - (item.stats?.success ?? item.stats?.ok ?? 0)),
+        cnSuccess: item.stats?.cn_success ?? item.stats?.cnSuccess ?? 0,
+        cnTotal: item.stats?.cn_total ?? item.stats?.cnTotal ?? 3,
+        cnAverageMs: item.stats?.cnAverageMs ?? item.stats?.cn_avg_ms ?? null,
+        globalAverageMs: item.stats?.globalAverageMs ?? item.stats?.global_avg_ms ?? null,
+        minLatencyMs: item.stats?.min_ms ?? null,
+        maxLatencyMs: item.stats?.max_ms ?? null,
+        cnTelecomMs: item.stats?.cnTelecomMs ?? item.stats?.cn_telecom_ms ?? null,
+        cnUnicomMs: item.stats?.cnUnicomMs ?? item.stats?.cn_unicom_ms ?? null,
+        cnMobileMs: item.stats?.cnMobileMs ?? item.stats?.cn_mobile_ms ?? null,
+      },
+      advice: [],
+      results: item.results || [],
+      checkedAt: (item.checked_at || 0) * 1000,
+    },
+  };
+}
+
+export const HostReachabilityBadge: React.FC<HostReachabilityBadgeProps> = React.memo(({
   hostId,
   ip,
   className = '',
@@ -71,40 +119,41 @@ export const HostReachabilityBadge: React.FC<HostReachabilityBadgeProps> = ({
       }
     } catch { }
 
+    const memCached = hostReachCache.get(hostId);
+    if (memCached && Date.now() - memCached.ts < HOST_REACH_CACHE_TTL_MS) {
+      setRawItem(memCached.item);
+      setTestedPort(memCached.testedPort);
+      setIsDualStack(memCached.isDualStack);
+      setStatsV6(memCached.statsV6);
+      setSummary(memCached.summary);
+      return;
+    }
+
     let active = true;
-    api.getReachabilityHost(hostId)
+    let req = hostReachInFlight.get(hostId);
+    if (!req) {
+      req = api.getReachabilityHost(hostId).finally(() => {
+        hostReachInFlight.delete(hostId);
+      });
+      hostReachInFlight.set(hostId, req);
+    }
+
+    req
       .then((res: any) => {
         const item = res?.item || res;
-        if (!active || !item || !item.target) return;
-        setRawItem(item);
-        setTestedPort(item.port || 0);
-        setIsDualStack(Boolean(item.is_dual_stack));
-        setStatsV6(item.stats_v6 || null);
-        setSummary({
-          target: item.target,
-          port: item.port || 0,
-          protocol: item.protocol || 'TCP',
-          verdict: item.verdict,
-          verdictLabel: item.verdict_label,
-          verdictDescription: item.verdict_desc || item.verdict_description || '',
-          stats: {
-            total: item.stats?.total || 18,
-            success: item.stats?.success ?? item.stats?.ok ?? 0,
-            failed: item.stats?.failed ?? ((item.stats?.total || 18) - (item.stats?.success ?? item.stats?.ok ?? 0)),
-            cnSuccess: item.stats?.cn_success ?? item.stats?.cnSuccess ?? 0,
-            cnTotal: item.stats?.cn_total ?? item.stats?.cnTotal ?? 3,
-            cnAverageMs: item.stats?.cnAverageMs ?? item.stats?.cn_avg_ms ?? null,
-            globalAverageMs: item.stats?.globalAverageMs ?? item.stats?.global_avg_ms ?? null,
-            minLatencyMs: item.stats?.min_ms ?? null,
-            maxLatencyMs: item.stats?.max_ms ?? null,
-            cnTelecomMs: item.stats?.cnTelecomMs ?? item.stats?.cn_telecom_ms ?? null,
-            cnUnicomMs: item.stats?.cnUnicomMs ?? item.stats?.cn_unicom_ms ?? null,
-            cnMobileMs: item.stats?.cnMobileMs ?? item.stats?.cn_mobile_ms ?? null,
-          },
-          advice: [],
-          results: item.results || [],
-          checkedAt: (item.checked_at || 0) * 1000,
-        });
+        if (!item || !item.target) return;
+        const entry = buildHostReachEntry(item);
+        if (hostReachCache.size >= 200) {
+          const oldestKey = hostReachCache.keys().next().value;
+          if (oldestKey !== undefined) hostReachCache.delete(oldestKey);
+        }
+        hostReachCache.set(hostId, entry);
+        if (!active) return;
+        setRawItem(entry.item);
+        setTestedPort(entry.testedPort);
+        setIsDualStack(entry.isDualStack);
+        setStatsV6(entry.statsV6);
+        setSummary(entry.summary);
       })
       .catch(() => { });
 
@@ -469,4 +518,4 @@ export const HostReachabilityBadge: React.FC<HostReachabilityBadgeProps> = ({
       )}
     </>
   );
-};
+});

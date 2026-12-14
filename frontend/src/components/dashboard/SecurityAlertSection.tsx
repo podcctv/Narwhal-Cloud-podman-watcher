@@ -30,7 +30,7 @@ interface SecurityAlertSectionProps {
   onSelectContainer: (identity: ContainerIdentity) => void;
 }
 
-export const SecurityAlertSection: React.FC<SecurityAlertSectionProps> = ({
+export const SecurityAlertSection: React.FC<SecurityAlertSectionProps> = React.memo(({
   alerts,
   onRefresh,
   onViewAllHistory,
@@ -547,4 +547,4 @@ export const SecurityAlertSection: React.FC<SecurityAlertSectionProps> = ({
       </section>
     </>
   );
-};
+});

@@ -69,7 +69,7 @@ interface ContainerCardCompactProps {
   isSubmitting?: boolean;
 }
 
-export const ContainerCardCompact: React.FC<ContainerCardCompactProps> = ({
+export const ContainerCardCompact: React.FC<ContainerCardCompactProps> = React.memo(({
   container: c,
   risk,
   activeAlerts = [],
@@ -554,4 +554,4 @@ export const ContainerCardCompact: React.FC<ContainerCardCompactProps> = ({
       </div>
     </article>
   );
-};
+});

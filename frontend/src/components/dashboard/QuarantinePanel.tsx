@@ -33,7 +33,7 @@ const labels: Record<string, string> = {
 
 export const QuarantinePanel: React.FC<{
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
-}> = ({ onToast }) => {
+}> = React.memo(({ onToast }) => {
   const [items, setItems] = useState<Quarantine[]>([]);
   const [error, setError] = useState('');
   const [role, setRole] = useState<'unknown' | 'viewer' | 'operator' | 'admin'>('unknown');
@@ -284,4 +284,4 @@ export const QuarantinePanel: React.FC<{
       />
     </section>
   );
-};
+});

@@ -447,6 +447,8 @@ def init_db() -> None:
             ON security_actions(host_id, status, updated_at);
         CREATE INDEX IF NOT EXISTS idx_security_actions_alert_created
             ON security_actions(alert_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_security_actions_status_updated
+            ON security_actions(status, updated_at);
         CREATE TABLE IF NOT EXISTS host_firewall_policies (
             host_id TEXT PRIMARY KEY,
             revision INTEGER NOT NULL,
@@ -1587,6 +1589,7 @@ def _process_report_sync(data: Dict[str, Any], client_ip: str) -> Dict[str, Any]
     automatic_stops_queued = 0
     automatic_deep_samples_queued = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         host_id = _reconcile_host(conn, host_id, node_id, ts, agent_version, client_config, client_ip)
         _maybe_queue_default_speedtest_policy(conn, host_id, node_id, agent_version, int(time.time()))
         automatic_stops_queued = process_connection_overloads(conn, host_id, ts, containers, incus_runtime_health)
@@ -1777,6 +1780,7 @@ def _process_report_sync(data: Dict[str, Any], client_ip: str) -> Dict[str, Any]
         motd_states = buyer_notifications.banner_states(conn, host_id)
         security_policy = security_routes.get_dynamic_security_policy(conn)
         if dispatch_buyer_notifications_for_alerts is _DEFAULT_DISPATCH_BUYER_NOTIFICATIONS:
+            conn.execute("BEGIN IMMEDIATE")
             buyer_notifications.reconcile(conn, host_id, int(time.time()))
             conn.commit()
     finally:
@@ -2513,37 +2517,44 @@ def history(host_id: str, container_name: str, runtime: str = "", project: str =
     minutes = max(5, min(minutes, 1440))
     start_ts = int(time.time()) - (minutes * 60)
     conn = db()
-    if runtime:
-        rows = conn.execute(
-            """
-            SELECT ts, cpu_percent, mem_percent, net_rx_bps, net_tx_bps, conn_count, payload_json
-            FROM reports
-            WHERE host_id=? AND runtime=? AND project=? AND container_name=? AND ts>=?
-            ORDER BY ts ASC
-            """,
-            (host_id, runtime, project, container_name, start_ts),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT ts, cpu_percent, mem_percent, net_rx_bps, net_tx_bps, conn_count, payload_json
-            FROM reports
-            WHERE host_id=? AND container_name=? AND ts>=?
-            ORDER BY ts ASC
-            """,
-            (host_id, container_name, start_ts),
-        ).fetchall()
-    conn.close()
+    try:
+        if runtime:
+            rows = conn.execute(
+                """
+                SELECT ts, cpu_percent, mem_percent, net_rx_bps, net_tx_bps, conn_count, payload_json
+                FROM reports
+                WHERE host_id=? AND runtime=? AND project=? AND container_name=? AND ts>=?
+                ORDER BY ts ASC
+                """,
+                (host_id, runtime, project, container_name, start_ts),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT ts, cpu_percent, mem_percent, net_rx_bps, net_tx_bps, conn_count, payload_json
+                FROM reports
+                WHERE host_id=? AND container_name=? AND ts>=?
+                ORDER BY ts ASC
+                """,
+                (host_id, container_name, start_ts),
+            ).fetchall()
+    finally:
+        conn.close()
 
     items = []
     for r in rows:
         rx = float(r["net_rx_bps"] or 0)
         tx = float(r["net_tx_bps"] or 0)
-        payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+        try:
+            payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         items.append({
             "timestamp": r["ts"],
             "timestamp_iso_utc8": format_utc8(r["ts"]),
-            "agent_version": report_agent_version(r["payload_json"]),
+            "agent_version": str(payload.get("_agent_version") or "unknown"),
             "cpu_percent": r["cpu_percent"],
             "mem_percent": r["mem_percent"],
             "net_rx_bps": rx,
@@ -2750,8 +2761,12 @@ def _decision_item(row: sqlite3.Row) -> Dict[str, Any]:
     return _alert_svc._decision_item(row)
 
 
-def _security_alert_item(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
-    return _alert_svc._security_alert_item(conn, row)
+def _security_alert_item(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    preloaded: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return _alert_svc._security_alert_item(conn, row, preloaded=preloaded)
 
 
 def _remediation_changed(message: str) -> bool:
@@ -3200,29 +3215,19 @@ async def poll_security_actions(
     return signed_json_response(res_payload, x_timestamp)
 
 
-@app.post("/api/v1/actions/result")
-async def security_action_result(
-    request: Request,
-    x_timestamp: str = Header(default=""),
-    x_signature: str = Header(default=""),
-) -> Response:
-    body = await request.body()
-    verify_signature(body, x_timestamp, x_signature)
-    try:
-        payload = json.loads(body)
-        action_id = int(payload.get("action_id"))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="invalid action result")
-    host_id = str(payload.get("host_id") or "")[:200]
-    node_id = str(payload.get("node_id") or "")[:128]
-    status = str(payload.get("status") or "").lower()
-    if status not in ("succeeded", "failed", "running"):
-        raise HTTPException(status_code=400, detail="status must be succeeded, failed, or running")
-    message = str(payload.get("message") or "")[:2000]
-    receipt_items = buyer_notifications.buyer_content.receipt_items(payload.get('items'))
-    now = int(time.time())
+def _apply_security_action_result_sync(
+    action_id: int,
+    host_id: str,
+    node_id: str,
+    status: str,
+    message: str,
+    receipt_items: List[Dict[str, Any]],
+    cleanup_run: Any,
+    now: int,
+) -> tuple[bool, str, Any]:
     conn = db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT host_id, status, action_type, alert_id, params_json FROM security_actions WHERE id=?",
             (action_id,),
@@ -3251,7 +3256,7 @@ async def security_action_result(
         committed = False
         if row["status"] not in ("succeeded", "failed", "cancelled"):
             if row['action_type'] in disk_cleanup.TYPES:
-                disk_cleanup.record(conn,host_id,node_id,payload.get('cleanup_run'))
+                disk_cleanup.record(conn, host_id, node_id, cleanup_run)
             conn.execute(
                 "UPDATE security_actions SET status=?, result_message=?, updated_at=? WHERE id=?",
                 (status, message, now, action_id),
@@ -3269,9 +3274,8 @@ async def security_action_result(
             if status in {'succeeded','failed'} and row['action_type'] == 'restart_container':
                 resource_overload_policy.record_action(conn, action_id, now)
                 buyer_notifications.reconcile(conn, host_id, now)
-                alert_row = conn.execute("SELECT alert_id FROM security_actions WHERE id=?", (action_id,)).fetchone()
-                if alert_row and int(alert_row[0] or 0) > 0:
-                    investigation.sync_states(conn, host_id, now, alert_id=int(alert_row[0]))
+                if row["alert_id"] and int(row["alert_id"] or 0) > 0:
+                    investigation.sync_states(conn, host_id, now, alert_id=int(row["alert_id"]))
             if status == "succeeded" and row["action_type"] == "self_uninstall":
                 _purge_host(conn, host_id)
                 invalidate_security_status_cache()
@@ -3289,15 +3293,50 @@ async def security_action_result(
             abuse_api.record_replacement_result(conn, row, params, status, now, message)
             conn.commit()
             committed = True
+        return committed, str(row["action_type"] or ""), row["alert_id"]
     finally:
         conn.close()
+
+
+@app.post("/api/v1/actions/result")
+async def security_action_result(
+    request: Request,
+    x_timestamp: str = Header(default=""),
+    x_signature: str = Header(default=""),
+) -> Response:
+    body = await request.body()
+    verify_signature(body, x_timestamp, x_signature)
+    try:
+        payload = json.loads(body)
+        action_id = int(payload.get("action_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="invalid action result")
+    host_id = str(payload.get("host_id") or "")[:200]
+    node_id = str(payload.get("node_id") or "")[:128]
+    status = str(payload.get("status") or "").lower()
+    if status not in ("succeeded", "failed", "running"):
+        raise HTTPException(status_code=400, detail="status must be succeeded, failed, or running")
+    message = str(payload.get("message") or "")[:2000]
+    receipt_items = buyer_notifications.buyer_content.receipt_items(payload.get('items'))
+    now = int(time.time())
+    committed, action_type, alert_id = await asyncio.to_thread(
+        _apply_security_action_result_sync,
+        action_id,
+        host_id,
+        node_id,
+        status,
+        message,
+        receipt_items,
+        payload.get('cleanup_run'),
+        now,
+    )
     if committed:
         invalidate_security_status_cache()
         publish_live_event("action", host_id)
-    if row['action_type'] in {'release_network_quarantine', 'confirm_replaced_network_quarantine'} and status in {'succeeded', 'failed'}:
+    if action_type in {'release_network_quarantine', 'confirm_replaced_network_quarantine'} and status in {'succeeded', 'failed'}:
         # A resolved release result may not appear in the next live sample;
         # update the existing Telegram card now, never leave "isolated" forever.
-        sync_configured_bot_alert_messages(host_id, alert_id=row['alert_id'])
+        await asyncio.to_thread(sync_configured_bot_alert_messages, host_id, alert_id=alert_id)
     return signed_json_response({"ok": True, "action_id": action_id}, x_timestamp)
 
 

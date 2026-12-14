@@ -217,7 +217,18 @@ def collect_sni_and_node_health(
     ]
 
     host_rows = conn.execute(
-        "SELECT host_id, agent_version, last_seen FROM hosts WHERE last_seen >= ? ORDER BY host_id",
+        """
+        SELECT h.host_id, h.agent_version, h.last_seen,
+               (SELECT hs.payload_json FROM host_security hs
+                WHERE hs.host_id = h.host_id
+                ORDER BY hs.ts DESC, hs.id DESC LIMIT 1) AS hs_payload,
+               (SELECT r.payload_json FROM reports r
+                WHERE r.host_id = h.host_id
+                ORDER BY r.ts DESC, r.id DESC LIMIT 1) AS rep_payload
+        FROM hosts h
+        WHERE h.last_seen >= ?
+        ORDER BY h.host_id
+        """,
         (now - stale_seconds,),
     ).fetchall()
     rfw_unhealthy: List[Dict[str, Any]] = []
@@ -225,14 +236,11 @@ def collect_sni_and_node_health(
     for h in host_rows:
         hid = h["host_id"]
         aver = str(h["agent_version"] or "")
-        hs = conn.execute(
-            "SELECT payload_json FROM host_security WHERE host_id=? ORDER BY id DESC LIMIT 1",
-            (hid,),
-        ).fetchone()
         rfw: Dict[str, Any] = {}
-        if hs and hs["payload_json"]:
+        hs_payload = h["hs_payload"]
+        if hs_payload:
             try:
-                sec = json.loads(hs["payload_json"])
+                sec = json.loads(hs_payload)
                 rfw = sec.get("rfw_service_health") or sec.get("rfw") or {}
             except Exception:
                 rfw = {}
@@ -245,14 +253,11 @@ def collect_sni_and_node_health(
                     "remediation": "请检查并安装/启用 rfw.service，并执行 /opt/narwhal-monitor/auto-update.sh client",
                 }
             )
-        rep = conn.execute(
-            "SELECT payload_json FROM reports WHERE host_id=? ORDER BY id DESC LIMIT 1",
-            (hid,),
-        ).fetchone()
         auto_upd: Dict[str, Any] = {}
-        if rep and rep["payload_json"]:
+        rep_payload = h["rep_payload"]
+        if rep_payload:
             try:
-                rp = json.loads(rep["payload_json"])
+                rp = json.loads(rep_payload)
                 auto_upd = (rp.get("operations") or {}).get("auto_update") or {}
             except Exception:
                 auto_upd = {}

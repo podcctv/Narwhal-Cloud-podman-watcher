@@ -27,34 +27,49 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
-        return None;
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
+}
+
+#[inline]
+fn decode_hex_into(hex: &str, out: &mut [u8]) -> bool {
     let raw = hex.as_bytes();
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        let s = std::str::from_utf8(pair).ok()?;
-        let byte = u8::from_str_radix(s, 16).ok()?;
-        out.push(byte);
+    if raw.len() != out.len() * 2 {
+        return false;
     }
-    Some(out)
+    for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let Some(hi) = hex_nibble(pair[0]) else {
+            return false;
+        };
+        let Some(lo) = hex_nibble(pair[1]) else {
+            return false;
+        };
+        *dst = (hi << 4) | lo;
+    }
+    true
 }
 
 pub fn decode_hex_ip_port(endpoint: &str, is_v6: bool) -> Option<(String, u16)> {
     let (ip_hex, port_hex) = endpoint.rsplit_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
-    let bytes = decode_hex_bytes(ip_hex)?;
 
     if !is_v6 {
-        if bytes.len() != 4 {
+        let mut bytes = [0u8; 4];
+        if !decode_hex_into(ip_hex, &mut bytes) {
             return None;
         }
         let addr = Ipv4Addr::new(bytes[3], bytes[2], bytes[1], bytes[0]);
         return Some((addr.to_string(), port));
     }
 
-    if bytes.len() != 16 {
+    let mut bytes = [0u8; 16];
+    if !decode_hex_into(ip_hex, &mut bytes) {
         return None;
     }
     let mut norm = [0u8; 16];
@@ -144,33 +159,56 @@ pub fn collect_socket_tables_from_root(proc_root: &Path, pid: u32) -> String {
     let mut tcp_entries: Vec<SocketEntry> = Vec::new();
     let mut udp_entries: Vec<SocketEntry> = Vec::new();
 
+    let mut line_buf = String::with_capacity(256);
     for (filename, is_v6, proto) in tables {
-        let Ok(content) = fs::read_to_string(net_dir.join(filename)) else {
+        let Ok(file) = fs::File::open(net_dir.join(filename)) else {
             continue;
         };
         read_files += 1;
-        for line in content.lines().skip(1) {
+        let mut reader = BufReader::new(file);
+        // Skip header line
+        line_buf.clear();
+        if reader.read_line(&mut line_buf).unwrap_or(0) == 0 {
+            continue;
+        }
+        loop {
+            line_buf.clear();
+            let Ok(n) = reader.read_line(&mut line_buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
             total_lines += 1;
-            let trimmed = line.trim();
+            let trimmed = line_buf.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() < 4 {
-                malformed = true;
-                continue;
-            }
-            let Some((local_ip, local_port)) = decode_hex_ip_port(parts[1], is_v6) else {
+            let mut cols = trimmed.split_whitespace();
+            let _slot = cols.next();
+            let Some(local_ep) = cols.next() else {
                 malformed = true;
                 continue;
             };
-            let Some((remote_ip, remote_port)) = decode_hex_ip_port(parts[2], is_v6) else {
+            let Some(remote_ep) = cols.next() else {
                 malformed = true;
                 continue;
             };
-            let state_hex = parts[3].to_ascii_uppercase();
-            let inode = parts
-                .get(9)
+            let Some(state_tok) = cols.next() else {
+                malformed = true;
+                continue;
+            };
+            let Some((local_ip, local_port)) = decode_hex_ip_port(local_ep, is_v6) else {
+                malformed = true;
+                continue;
+            };
+            let Some((remote_ip, remote_port)) = decode_hex_ip_port(remote_ep, is_v6) else {
+                malformed = true;
+                continue;
+            };
+            let state_hex = state_tok.to_ascii_uppercase();
+            let inode = cols
+                .nth(5)
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
 
@@ -255,71 +293,81 @@ pub struct ConntrackEntry {
 }
 
 pub fn parse_conntrack_line(line: &str) -> Option<ConntrackEntry> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
     let mut proto: Option<&'static str> = None;
-    let mut proto_idx: Option<usize> = None;
-    for (idx, tok) in tokens.iter().take(8).enumerate() {
-        if tok.eq_ignore_ascii_case("tcp") {
-            proto = Some("tcp");
-            proto_idx = Some(idx);
-            break;
-        } else if tok.eq_ignore_ascii_case("udp") {
-            proto = Some("udp");
-            proto_idx = Some(idx);
-            break;
-        }
-    }
-    let proto = proto?;
-
+    let mut proto_idx: usize = 0;
+    let mut tcp_state_digits_ok = false;
     let mut state = String::new();
-    if proto == "tcp" {
-        if let Some(i) = proto_idx {
-            if i + 3 < tokens.len()
-                && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
-                && tokens[i + 2].bytes().all(|b| b.is_ascii_digit())
-                && !tokens[i + 3].contains('=')
-                && !tokens[i + 3].starts_with('[')
-            {
-                state = tokens[i + 3].to_ascii_uppercase();
+
+    let mut src_vals: [&str; 2] = ["", ""];
+    let mut src_count: usize = 0;
+    let mut dst_vals: [&str; 2] = ["", ""];
+    let mut dst_count: usize = 0;
+    let mut sport_vals: [u16; 2] = [0, 0];
+    let mut sport_count: usize = 0;
+    let mut dport_vals: [u16; 2] = [0, 0];
+    let mut dport_count: usize = 0;
+    let mut packet_vals: [u64; 2] = [0, 0];
+    let mut packet_count: usize = 0;
+    let mut saw_any = false;
+
+    for (idx, tok) in line.split_whitespace().enumerate() {
+        saw_any = true;
+        if proto.is_none() && idx < 8 {
+            if tok.eq_ignore_ascii_case("tcp") {
+                proto = Some("tcp");
+                proto_idx = idx;
+                tcp_state_digits_ok = true;
+            } else if tok.eq_ignore_ascii_case("udp") {
+                proto = Some("udp");
+                proto_idx = idx;
+            }
+        } else if proto == Some("tcp") && tcp_state_digits_ok {
+            let rel = idx - proto_idx;
+            if rel == 1 || rel == 2 {
+                if !tok.bytes().all(|b| b.is_ascii_digit()) {
+                    tcp_state_digits_ok = false;
+                }
+            } else if rel == 3 {
+                if !tok.contains('=') && !tok.starts_with('[') {
+                    state = tok.to_ascii_uppercase();
+                }
+                tcp_state_digits_ok = false;
             }
         }
-    }
 
-    let mut src_vals: Vec<&str> = Vec::with_capacity(2);
-    let mut dst_vals: Vec<&str> = Vec::with_capacity(2);
-    let mut sport_vals: Vec<u16> = Vec::with_capacity(2);
-    let mut dport_vals: Vec<u16> = Vec::with_capacity(2);
-    let mut packet_vals: Vec<u64> = Vec::with_capacity(2);
-
-    for tok in &tokens {
         if let Some(v) = tok.strip_prefix("src=") {
-            if src_vals.len() < 2 {
-                src_vals.push(v);
+            if src_count < 2 {
+                src_vals[src_count] = v;
+                src_count += 1;
             }
         } else if let Some(v) = tok.strip_prefix("dst=") {
-            if dst_vals.len() < 2 {
-                dst_vals.push(v);
+            if dst_count < 2 {
+                dst_vals[dst_count] = v;
+                dst_count += 1;
             }
         } else if let Some(v) = tok.strip_prefix("sport=") {
-            if sport_vals.len() < 2 {
-                sport_vals.push(v.parse::<u16>().unwrap_or(0));
+            if sport_count < 2 {
+                sport_vals[sport_count] = v.parse::<u16>().unwrap_or(0);
+                sport_count += 1;
             }
         } else if let Some(v) = tok.strip_prefix("dport=") {
-            if dport_vals.len() < 2 {
-                dport_vals.push(v.parse::<u16>().unwrap_or(0));
+            if dport_count < 2 {
+                dport_vals[dport_count] = v.parse::<u16>().unwrap_or(0);
+                dport_count += 1;
             }
         } else if let Some(v) = tok.strip_prefix("packets=") {
-            if packet_vals.len() < 2 {
-                packet_vals.push(v.parse::<u64>().unwrap_or(0));
+            if packet_count < 2 {
+                packet_vals[packet_count] = v.parse::<u64>().unwrap_or(0);
+                packet_count += 1;
             }
         }
     }
 
-    if src_vals.len() < 2 || dst_vals.len() < 2 {
+    if !saw_any {
+        return None;
+    }
+    let proto = proto?;
+    if src_count < 2 || dst_count < 2 {
         return None;
     }
 
@@ -328,15 +376,15 @@ pub fn parse_conntrack_line(line: &str) -> Option<ConntrackEntry> {
         state,
         src: src_vals[0].to_string(),
         dst: dst_vals[0].to_string(),
-        sport: *sport_vals.first().unwrap_or(&0),
-        dport: *dport_vals.first().unwrap_or(&0),
+        sport: sport_vals[0],
+        dport: dport_vals[0],
         reply_src: src_vals[1].to_string(),
         reply_dst: dst_vals[1].to_string(),
-        reply_sport: *sport_vals.get(1).unwrap_or(&0),
-        reply_dport: *dport_vals.get(1).unwrap_or(&0),
+        reply_sport: sport_vals[1],
+        reply_dport: dport_vals[1],
         unreplied: line.contains("[UNREPLIED]"),
-        original_packets: *packet_vals.first().unwrap_or(&0),
-        reply_packets: *packet_vals.get(1).unwrap_or(&0),
+        original_packets: packet_vals[0],
+        reply_packets: packet_vals[1],
     })
 }
 
@@ -518,5 +566,24 @@ mod tests {
         assert_eq!(entries_lim.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decode_hex_and_parse_conntrack_edge_cases() {
+        assert!(decode_hex_ip_port("0100007F:1F90", false).is_some());
+        assert!(decode_hex_ip_port("0100007:1F90", false).is_none());
+        assert!(decode_hex_ip_port("ZZZZZZZZ:1F90", false).is_none());
+        assert!(decode_hex_ip_port("0100007F:1F90", true).is_none());
+
+        assert!(parse_conntrack_line("").is_none());
+        assert!(parse_conntrack_line("   ").is_none());
+        assert!(parse_conntrack_line("ipv4 2 icmp 1 30 src=1.1.1.1 dst=2.2.2.2").is_none());
+        let tcp_no_state = parse_conntrack_line(
+            "ipv4 2 tcp 6 120 src=1.1.1.1 dst=2.2.2.2 sport=1234 dport=80 src=2.2.2.2 dst=1.1.1.1 sport=80 dport=1234",
+        )
+        .expect("tcp without state token");
+        assert_eq!(tcp_no_state.state, "");
+        assert_eq!(tcp_no_state.sport, 1234);
+        assert_eq!(tcp_no_state.reply_dport, 1234);
     }
 }

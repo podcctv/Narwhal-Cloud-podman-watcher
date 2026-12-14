@@ -1,4 +1,5 @@
 """Public VPS -> Zstatic TCP measurements, isolated from private monitoring data."""
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -766,13 +767,17 @@ def attach(app, db, static_dir, verify_signature, signed_response):
         payload = await body_json(request, 1024)
         if set(payload) != {"source_id", "scope"} or not all(isinstance(v, str) for v in payload.values()):
             raise HTTPException(400, "请选择公开目录中的小鸡与测试范围")
-        conn = db()
-        try:
-            result = admit(conn, payload["source_id"], payload["scope"], int(time.time()))
-            result["job"] = public_job_payload(result["job"])
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
-        finally:
-            conn.close()
+        def _start_job():
+            conn = db()
+            try:
+                result = admit(conn, payload["source_id"], payload["scope"], int(time.time()))
+                result["job"] = public_job_payload(result["job"])
+                return result
+            finally:
+                conn.close()
+
+        result = await asyncio.to_thread(_start_job)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get(PUBLIC + "/jobs/{job_id}")
     def job(job_id: str):
@@ -804,11 +809,14 @@ def attach(app, db, static_dir, verify_signature, signed_response):
             payload = json.loads(raw)
         except ValueError:
             raise HTTPException(400, "invalid JSON") from None
-        conn = db()
-        try:
-            return signed_response(report(conn, payload, int(time.time())), ts)
-        finally:
-            conn.close()
+        def _apply_report():
+            conn = db()
+            try:
+                return report(conn, payload, int(time.time()))
+            finally:
+                conn.close()
+
+        return signed_response(await asyncio.to_thread(_apply_report), ts)
 
     def admin(request):
         if getattr(request.state, "dashboard_role", "") != "admin":

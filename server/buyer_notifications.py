@@ -486,13 +486,28 @@ def render(alert, state, node="", conn=None):
     return buyer_content.render(alert, state, node, action)
 
 
-def recovery(conn, alert):
-    """Episode-scoped duration, with explicit legacy/unverified closure states."""
+def _build_recovery(alert, state, verified_at, resolve_created_at):
+    """Build episode-scoped recovery payload from resolved timestamps."""
     first = int(alert['first_seen'])
     result = {'state': 'ongoing', 'verified': False, 'recovered_at': None,
               'duration_seconds': None, 'closed_at': None, 'closed_duration_seconds': None}
     if alert['status'] not in {'resolved', 'remediated'}:
         return result
+    if state == 'verified' and verified_at >= first and verified_at:
+        result.update(state='verified', verified=True, recovered_at=verified_at, duration_seconds=verified_at-first)
+        return result
+    closed = int(resolve_created_at) if resolve_created_at is not None else int(alert['last_seen']) if alert['status'] == 'resolved' else 0
+    result.update(state='legacy_verified' if state == 'verified' else 'manual_closed' if resolve_created_at is not None else 'unverified')
+    if closed >= first and closed:
+        result.update(closed_at=closed, closed_duration_seconds=closed-first)
+    return result
+
+
+def recovery(conn, alert):
+    """Episode-scoped duration, with explicit legacy/unverified closure states."""
+    first = int(alert['first_seen'])
+    if alert['status'] not in {'resolved', 'remediated'}:
+        return _build_recovery(alert, 'ongoing', 0, None)
     state = current_state(conn, alert)
     check = conn.execute('SELECT verified_at FROM buyer_checks WHERE alert_id=? AND episode=?', (alert['id'], first)).fetchone()
     verified_at = int(check[0] or 0) if check else 0
@@ -500,14 +515,76 @@ def recovery(conn, alert):
         old = conn.execute("SELECT r.ts FROM ops_rechecks r JOIN security_actions a ON a.id=r.action_id WHERE a.alert_id=? AND a.created_at>=? AND r.status='verified' AND r.ts>=? ORDER BY r.ts LIMIT 1", (alert['id'], first, first)).fetchone()
         verified_at = int(old[0]) if old else 0
     if state == 'verified' and verified_at >= first and verified_at:
-        result.update(state='verified', verified=True, recovered_at=verified_at, duration_seconds=verified_at-first)
-        return result
+        return _build_recovery(alert, state, verified_at, None)
     decision = conn.execute("SELECT created_at FROM security_alert_decisions WHERE alert_id=? AND decision='resolve' AND created_at>=? ORDER BY id DESC LIMIT 1", (alert['id'], first)).fetchone()
-    closed = int(decision[0]) if decision else int(alert['last_seen']) if alert['status'] == 'resolved' else 0
-    result.update(state='legacy_verified' if state == 'verified' else 'manual_closed' if decision else 'unverified')
-    if closed >= first and closed:
-        result.update(closed_at=closed, closed_duration_seconds=closed-first)
-    return result
+    return _build_recovery(alert, state, verified_at, int(decision[0]) if decision else None)
+
+
+def recoveries(conn, alerts):
+    """Batch-compute recovery payloads for many alerts without N+1 queries."""
+    closed_alerts = [a for a in alerts if a['status'] in {'resolved', 'remediated'}]
+    results = {}
+    for a in alerts:
+        if a['status'] not in {'resolved', 'remediated'}:
+            results[int(a['id'])] = _build_recovery(a, 'ongoing', 0, None)
+    if not closed_alerts:
+        return results
+    rechecks_by_alert = {}
+    checks_by_key = {}
+    resolves_by_alert = {}
+    alert_ids = sorted({int(a['id']) for a in closed_alerts})
+    for idx in range(0, len(alert_ids), 400):
+        chunk = alert_ids[idx:idx + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT a.alert_id, a.created_at, r.status, r.ts FROM ops_rechecks r "
+            f"JOIN security_actions a ON a.id=r.action_id "
+            f"WHERE a.alert_id IN ({placeholders}) ORDER BY r.ts DESC, r.action_id DESC",
+            chunk,
+        ).fetchall():
+            rechecks_by_alert.setdefault(int(row["alert_id"]), []).append(row)
+        for row in conn.execute(
+            f"SELECT alert_id, episode, state, verified_at FROM buyer_checks WHERE alert_id IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            checks_by_key[(int(row["alert_id"]), int(row["episode"]))] = row
+        for row in conn.execute(
+            f"SELECT alert_id, created_at FROM security_alert_decisions "
+            f"WHERE alert_id IN ({placeholders}) AND decision='resolve' ORDER BY id DESC",
+            chunk,
+        ).fetchall():
+            resolves_by_alert.setdefault(int(row["alert_id"]), []).append(int(row["created_at"]))
+    for alert in closed_alerts:
+        aid = int(alert['id'])
+        first = int(alert['first_seen'])
+        recheck_rows = rechecks_by_alert.get(aid, [])
+        recheck_status = None
+        for r in recheck_rows:
+            if int(r["ts"] or 0) >= first:
+                recheck_status = r["status"]
+                break
+        check = checks_by_key.get((aid, first))
+        if recheck_status is not None and (alert["status"] != "active" or recheck_status != "verified"):
+            state = recheck_status
+        elif check is not None:
+            state = check["state"]
+        else:
+            state = "awaiting_report" if alert["status"] == "remediated" else alert["status"]
+        verified_at = int(check["verified_at"] or 0) if check else 0
+        if state == 'verified' and not verified_at:
+            for r in reversed(recheck_rows):
+                rts = int(r["ts"] or 0)
+                if int(r["created_at"] or 0) >= first and r["status"] == 'verified' and rts >= first:
+                    verified_at = rts
+                    break
+        resolve_created_at = None
+        if not (state == 'verified' and verified_at >= first and verified_at):
+            for cts in resolves_by_alert.get(aid, []):
+                if cts >= first:
+                    resolve_created_at = cts
+                    break
+        results[aid] = _build_recovery(alert, state, verified_at, resolve_created_at)
+    return results
 
 
 def reconcile(conn, host, now):
@@ -831,6 +908,7 @@ def work_user_notices(db, now, sender):
             pass
         if status == 'retrying' and notice['attempts']+1 >= MAX_ATTEMPTS:
             status = 'failed'
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("UPDATE buyer_user_notices SET telegram_status=?,telegram_error=?,telegram_updated_at=?,last_error=?,due_at=?,updated_at=? WHERE id=? AND telegram_status='sending'", (status,error,now,error,due,now,notice['id']))
         attempt = int(notice.get('telegram_attempts') or 0) + 1
         _notice_event(conn, notice['id'], 'telegram', status, attempt, now, error or ('上游已受理，不代表用户已阅读' if status == 'succeeded' else ''))
@@ -1091,17 +1169,21 @@ def test_notification(db, payload, sender=deliver):
         record=conn.execute("INSERT INTO buyer_outbox(event_key,alert_id,host_id,runtime,project,container_name,state,severity,subject,message,machine_id,user_id,scope,status,due_at,created_at,updated_at,attempts,batch_id) VALUES(?,0,'manual-test','','','manual-test','test','info',?,?,?,?,?,'sending',?,?,?,1,?)",(batch,subject,message,machine,user,scope,now,now,now,batch)).lastrowid
         conn.commit()
         http=0
+        cooldown_next_at = None
         try:
             status,http=sender(cfg,machine,user,scope,subject,message,batch)
             error="" if status=="succeeded" else "上游未确认成功"
         except urllib.error.HTTPError as exc:
             status,http,error="failed",exc.code,f"上游 HTTP {exc.code}"
             if http==429:
-                conn.execute("UPDATE buyer_cooldowns SET next_at=? WHERE machine_id=?",(retry_after(exc.headers,now),machine))
+                cooldown_next_at = retry_after(exc.headers,now)
         except ValueError:
             status,error="failed","API URL / 标识配置无效"
         except Exception:
             status,error="uncertain","网络异常，结果不确定，不自动重发"
+        conn.execute("BEGIN IMMEDIATE")
+        if cooldown_next_at is not None:
+            conn.execute("UPDATE buyer_cooldowns SET next_at=? WHERE machine_id=?",(cooldown_next_at,machine))
         conn.execute("UPDATE buyer_outbox SET status=?,http_status=?,last_error=?,updated_at=? WHERE id=?",(status,http,error,now,record))
         conn.commit()
         return {"ok":status=="succeeded","message":"测试投递成功" if status=="succeeded" else error,"status_code":http,"delivery_status":status,"record_id":record,"audience":audience}

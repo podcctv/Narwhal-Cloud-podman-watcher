@@ -35,13 +35,40 @@ const toneClasses: Record<SignalTone, string> = {
   muted: 'border-[#cbd7e6] bg-[#eef3f9] text-[#4a607a]',
 };
 
-const matchingAlerts = (container: ContainerItem, alerts: SecurityAlert[] = []) => alerts.filter((alert) =>
-  alert.host_id === container.host_id &&
-  alert.runtime === container.runtime &&
-  (alert.project || '') === (container.project || '') &&
-  alert.container_name === container.container_name &&
-  alert.status === 'active'
-);
+const activeAlertsIndexCache = new WeakMap<SecurityAlert[], Map<string, SecurityAlert[]>>();
+
+const containerAlertKey = (
+  hostId: string,
+  runtime: string,
+  project: string | undefined,
+  containerName: string | undefined
+) => `${hostId}\0${runtime}\0${project || ''}\0${containerName || ''}`;
+
+export const getActiveAlertsForContainer = (
+  container: Pick<ContainerItem, 'host_id' | 'runtime' | 'project' | 'container_name'>,
+  alerts: SecurityAlert[] = []
+): SecurityAlert[] => {
+  if (!alerts.length) return [];
+  let index = activeAlertsIndexCache.get(alerts);
+  if (!index) {
+    index = new Map<string, SecurityAlert[]>();
+    for (const alert of alerts) {
+      if (alert.status !== 'active' || !alert.container_name) continue;
+      const key = containerAlertKey(alert.host_id, alert.runtime, alert.project, alert.container_name);
+      const bucket = index.get(key);
+      if (bucket) {
+        bucket.push(alert);
+      } else {
+        index.set(key, [alert]);
+      }
+    }
+    activeAlertsIndexCache.set(alerts, index);
+  }
+  return index.get(containerAlertKey(container.host_id, container.runtime, container.project, container.container_name)) || [];
+};
+
+const matchingAlerts = (container: ContainerItem, alerts: SecurityAlert[] = []) =>
+  getActiveAlertsForContainer(container, alerts);
 
 const RESOURCE_GUARD_LABELS = [
   { key: 'cpu_guard', label: 'CPU' },
@@ -267,7 +294,7 @@ const buildSignals = (container: ContainerItem, alerts: SecurityAlert[]): Contai
   return signals;
 };
 
-export const ContainerStateBadges: React.FC<ContainerStateBadgesProps> = ({
+export const ContainerStateBadges: React.FC<ContainerStateBadgesProps> = React.memo(({
   container,
   activeAlerts = [],
   maxVisible = 5,
@@ -300,4 +327,4 @@ export const ContainerStateBadges: React.FC<ContainerStateBadgesProps> = ({
       )}
     </div>
   );
-};
+});

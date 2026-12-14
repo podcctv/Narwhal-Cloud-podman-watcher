@@ -140,6 +140,28 @@ pub(crate) fn resolve_safe_container_cgroup(
     stable_id: &str,
     name: &str,
 ) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(cgroup_root)
+        .map_err(|e| format!("无法读取 cgroup 根目录：{}", e.kind()))?;
+    resolve_safe_container_cgroup_with_canon_root(
+        proc_root,
+        cgroup_root,
+        &canon_root,
+        pid,
+        runtime,
+        stable_id,
+        name,
+    )
+}
+
+pub(crate) fn resolve_safe_container_cgroup_with_canon_root(
+    proc_root: &Path,
+    cgroup_root: &Path,
+    canon_root: &Path,
+    pid: Option<u32>,
+    runtime: &str,
+    stable_id: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
     let pid = pid
         .filter(|&p| p > 1)
         .ok_or_else(|| "容器宿主机 PID 不可用".to_string())?;
@@ -172,15 +194,13 @@ pub(crate) fn resolve_safe_container_cgroup(
         return Err("容器 cgroup 路径格式无效".to_string());
     }
 
-    let canon_root = fs::canonicalize(cgroup_root)
-        .map_err(|e| format!("无法读取 cgroup 根目录：{}", e.kind()))?;
     let mut process_cg = cgroup_root.to_path_buf();
     for p in &parts {
         process_cg.push(p);
     }
     let canon_proc_cg = fs::canonicalize(&process_cg)
         .map_err(|e| format!("无法解析容器 cgroup 路径：{}", e.kind()))?;
-    if canon_proc_cg == canon_root || !canon_proc_cg.starts_with(&canon_root) {
+    if canon_proc_cg == canon_root || !canon_proc_cg.starts_with(canon_root) {
         return Err("容器 cgroup 路径越出受控目录".to_string());
     }
 
@@ -251,7 +271,7 @@ pub(crate) fn resolve_safe_container_cgroup(
     }
     let canon_boundary = fs::canonicalize(&boundary)
         .map_err(|e| format!("无法解析容器资源边界 cgroup：{}", e.kind()))?;
-    if canon_boundary == canon_root || !canon_boundary.starts_with(&canon_root) {
+    if canon_boundary == canon_root || !canon_boundary.starts_with(canon_root) {
         return Err("容器资源 cgroup 路径越出受控目录".to_string());
     }
     let events_raw = fs::read_to_string(canon_boundary.join("cgroup.events"))
@@ -262,25 +282,30 @@ pub(crate) fn resolve_safe_container_cgroup(
     Ok(canon_boundary)
 }
 
-pub(crate) fn read_container_cpu_psi_avg10(
+pub(crate) fn resolve_container_cgroup_for_sample(
     proc_root: &Path,
     cgroup_root: &Path,
+    canon_root: &Path,
     c: &ContainerSample,
-) -> Option<f64> {
+) -> Option<PathBuf> {
     let identity = if !c.stable_id.is_empty() {
         c.stable_id.as_str()
     } else {
         c.id.as_str()
     };
-    let boundary = resolve_safe_container_cgroup(
+    resolve_safe_container_cgroup_with_canon_root(
         proc_root,
         cgroup_root,
+        canon_root,
         c.pid,
         &c.runtime,
         identity,
         &c.name,
     )
-    .ok()?;
+    .ok()
+}
+
+pub(crate) fn read_cpu_psi_avg10_from_boundary(boundary: &Path) -> Option<f64> {
     match cgroup_probe::read_psi(&boundary.join("cpu.pressure")) {
         PsiStatus::Ready { some: Some(sec), .. } => Some(sec.avg10),
         _ => None,

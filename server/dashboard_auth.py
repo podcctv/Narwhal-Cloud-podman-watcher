@@ -176,7 +176,7 @@ def attach(app, db, credentials, agent_paths, callback_prefix, static_dir):
                 or (path.startswith("/assets/") and request.method in {"GET", "HEAD"})):
             return await call_next(request)
         token = request.cookies.get(COOKIE, "")
-        account = validate(token)
+        account = await asyncio.to_thread(validate, token)
         cookie_auth = bool(account)
         # Preemptive Basic remains available for CLI integrations, not browser caches.
         if not account and "sec-fetch-mode" not in request.headers:
@@ -214,14 +214,21 @@ def attach(app, db, credentials, agent_paths, callback_prefix, static_dir):
         response = await call_next(request) if allowed else error(403, "当前角色无此操作权限")
         response.headers["Cache-Control"] = "no-store"
         if request.method not in SAFE_METHODS:
-            conn = db()
-            try:
-                # Never record bodies, queries, auth headers, tokens or passwords.
-                conn.execute("INSERT INTO ops_audit(ts,username,method,path,status) VALUES(?,?,?,?,?)",
-                             (int(time.time()), username, request.method, path[:500], response.status_code))
-                conn.commit()
-            finally:
-                conn.close()
+            ts_now = int(time.time())
+            audit_path = path[:500]
+            audit_status = response.status_code
+
+            def _record_audit():
+                conn = db()
+                try:
+                    # Never record bodies, queries, auth headers, tokens or passwords.
+                    conn.execute("INSERT INTO ops_audit(ts,username,method,path,status) VALUES(?,?,?,?,?)",
+                                 (ts_now, username, request.method, audit_path, audit_status))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            await asyncio.to_thread(_record_audit)
         return response
 
     @app.api_route("/login", methods=["GET", "HEAD"])
@@ -234,7 +241,7 @@ def attach(app, db, credentials, agent_paths, callback_prefix, static_dir):
     @app.get("/api/v1/auth/status")
     async def auth_status(request: Request):
         token = request.cookies.get(COOKIE, "")
-        account = validate(token)
+        account = await asyncio.to_thread(validate, token)
         if account:
             return JSONResponse({"authenticated": True, "username": account[0], "role": account[1]}, headers={"Cache-Control": "no-store"})
         return JSONResponse({"authenticated": False}, headers={"Cache-Control": "no-store"})

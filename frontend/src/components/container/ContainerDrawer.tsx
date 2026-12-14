@@ -329,7 +329,7 @@ const formatMinutes = (seconds?: number) => {
   return `${minutes} 分钟`;
 };
 
-export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
+export const ContainerDrawer: React.FC<ContainerDrawerProps> = React.memo(({
   identity,
   activeAlerts = [],
   onClose,
@@ -361,11 +361,28 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
   const drawerBodyRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
+  const onToastRef = useRef(onToast);
+  const onRefreshRef = useRef(onRefresh);
+  const loadSeqRef = useRef(0);
   const pendingDecisionRef = useRef(pendingDecision);
+
+  const identityKey = identity
+    ? `${identity.host_id}\0${identity.runtime}\0${identity.project || ''}\0${identity.container_name}\0${identity.container_id || ''}`
+    : '';
+  const activeIdentityKeyRef = useRef(identityKey);
+  activeIdentityKeyRef.current = identityKey;
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    onToastRef.current = onToast;
+  }, [onToast]);
+
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  }, [onRefresh]);
 
   useEffect(() => {
     pendingDecisionRef.current = pendingDecision;
@@ -432,11 +449,13 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
 
   const saveUserNote = async () => {
     if (!identity || !container?.container_id) return;
+    const reqKey = identityKey;
+    const targetIdentity = { ...identity, container_id: container.container_id };
     setIsSavingUserNote(true);
     try {
       const preserveUpstreamEmail = container.user_email_source === 'upstream'
         && userEmail.trim() === (container.user_email || '');
-      const saved = await api.saveContainerUserNote({ ...identity, container_id: container.container_id }, {
+      const saved = await api.saveContainerUserNote(targetIdentity, {
         // Keep an unchanged API-sourced email automatic; saving a note should
         // not silently convert the upstream value into a manual override.
         user_email: preserveUpstreamEmail ? '' : userEmail.trim(),
@@ -444,10 +463,11 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
       });
       let refreshedUserNote = null;
       try {
-        refreshedUserNote = await api.getContainerUserNote({ ...identity, container_id: container.container_id });
+        refreshedUserNote = await api.getContainerUserNote(targetIdentity);
       } catch {
         // Saving succeeded; a failed metadata refresh must not turn it into an error.
       }
+      if (activeIdentityKeyRef.current !== reqKey) return;
       const fallbackSource = preserveUpstreamEmail ? 'upstream' : userEmail.trim() ? 'manual' : '';
       setContainer((current) => current ? {
         ...current,
@@ -455,12 +475,16 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
         ...(refreshedUserNote || {}),
         user_email_source: refreshedUserNote?.user_email_source ?? fallbackSource,
       } : current);
-      onToast('success', saved.user_email || saved.user_note ? '用户邮箱与备注已保存，可通过全局搜索定位容器' : '用户邮箱与备注已清除');
-      onRefresh();
+      onToastRef.current('success', saved.user_email || saved.user_note ? '用户邮箱与备注已保存，可通过全局搜索定位容器' : '用户邮箱与备注已清除');
+      onRefreshRef.current();
     } catch (err: any) {
-      onToast('error', `保存用户备注失败：${err.message || err}`);
+      if (activeIdentityKeyRef.current === reqKey) {
+        onToastRef.current('error', `保存用户备注失败：${err.message || err}`);
+      }
     } finally {
-      setIsSavingUserNote(false);
+      if (activeIdentityKeyRef.current === reqKey) {
+        setIsSavingUserNote(false);
+      }
     }
   };
 
@@ -468,14 +492,17 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
     decision: 'deny' | 'allow_silent' | 'resolve' | 'release_udp_throttle' | 'freeze_container' | 'unfreeze_container' | 'apply_udp_blackhole' | 'release_udp_blackhole' | string
   ) => {
     if (!identity) return;
+    const reqKey = identityKey;
+    const targetIdentity = identity;
     setIsDrawerActionLoading(true);
     try {
       const currentAlert = activeActionableAlert;
       const res = await api.dispositionContainer(
-        { ...identity, alert_id: currentAlert?.id ?? identity.alert_id },
+        { ...targetIdentity, alert_id: currentAlert?.id ?? targetIdentity.alert_id },
         decision,
       );
-      onToast(
+      if (activeIdentityKeyRef.current !== reqKey) return;
+      onToastRef.current(
         'success',
         decision === 'deny'
           ? (res.queued ? '处置指令已下发节点执行' : '安全处置已更新')
@@ -494,71 +521,89 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
           : '已成功应用操作'
       );
       const latestData = await api.getLatest(true);
+      if (activeIdentityKeyRef.current !== reqKey) return;
       const found = latestData.items.find(
         (c) =>
-          c.host_id === identity.host_id &&
-          c.runtime === identity.runtime &&
-          (c.project || '') === (identity.project || '') &&
-          c.container_name === identity.container_name &&
-          (!identity.container_id || c.container_id === identity.container_id)
+          c.host_id === targetIdentity.host_id &&
+          c.runtime === targetIdentity.runtime &&
+          (c.project || '') === (targetIdentity.project || '') &&
+          c.container_name === targetIdentity.container_name &&
+          (!targetIdentity.container_id || c.container_id === targetIdentity.container_id)
       );
       setContainer(found || null);
+      onRefreshRef.current();
     } catch (err: any) {
-      onToast('error', `操作失败：${err.message || err}`);
+      if (activeIdentityKeyRef.current === reqKey) {
+        onToastRef.current('error', `操作失败：${err.message || err}`);
+      }
     } finally {
-      setIsDrawerActionLoading(false);
+      if (activeIdentityKeyRef.current === reqKey) {
+        setIsDrawerActionLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    setContainer(null);
+    setHistory([]);
+    setDiagnostic(null);
+    setPendingDecision(null);
+    setIsDrawerActionLoading(false);
+    setIsSavingUserNote(false);
+    setUserEmail('');
+    setUserNote('');
+    setActiveAnchor('drawer-sec-resources');
+
     if (!identity) {
-      setContainer(null);
-      setHistory([]);
-      setDiagnostic(null);
+      loadSeqRef.current += 1;
       return;
     }
 
     let isMounted = true;
-    setContainer(null);
+    const targetIdentity = identity;
 
     const loadData = async () => {
+      const reqSeq = ++loadSeqRef.current;
       try {
         const [latestData, histData, diagData] = await Promise.all([
           api.getLatest(true),
-          api.getContainerHistory(identity, 1440),
-          api.getContainerDiagnostic(identity),
+          api.getContainerHistory(targetIdentity, 1440),
+          api.getContainerDiagnostic(targetIdentity),
         ]);
 
-        if (!isMounted) return;
+        if (!isMounted || reqSeq !== loadSeqRef.current) return;
 
         const found = latestData.items.find(
           (c) =>
-            c.host_id === identity.host_id &&
-            c.runtime === identity.runtime &&
-            (c.project || '') === (identity.project || '') &&
-            c.container_name === identity.container_name &&
-            (!identity.container_id || c.container_id === identity.container_id)
+            c.host_id === targetIdentity.host_id &&
+            c.runtime === targetIdentity.runtime &&
+            (c.project || '') === (targetIdentity.project || '') &&
+            c.container_name === targetIdentity.container_name &&
+            (!targetIdentity.container_id || c.container_id === targetIdentity.container_id)
         );
 
         setContainer(found || null);
         setHistory(histData.items || []);
         setDiagnostic(diagData);
       } catch (err: any) {
-        if (isMounted) {
-          onToast('error', `加载容器指标失败：${err.message || err}`);
+        if (isMounted && reqSeq === loadSeqRef.current) {
+          onToastRef.current('error', `加载容器指标失败：${err.message || err}`);
         }
       }
     };
 
-    loadData();
+    void loadData();
 
     // Refresh every 15s when drawer is open
-    const interval = setInterval(loadData, 15000);
+    const interval = setInterval(() => {
+      void loadData();
+    }, 15000);
     return () => {
       isMounted = false;
+      loadSeqRef.current += 1;
       clearInterval(interval);
     };
-  }, [identity]);
+  }, [identityKey]);
 
   if (!identity) return null;
 
@@ -1783,7 +1828,19 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
                 diagnostic={diagnostic}
                 isStale={Boolean(container?.alerts?.stale)}
                 onRefresh={() => {
-                  api.getContainerDiagnostic(identity).then(setDiagnostic);
+                  const reqKey = identityKey;
+                  const reqSeq = loadSeqRef.current;
+                  api.getContainerDiagnostic(identity)
+                    .then((diagData) => {
+                      if (activeIdentityKeyRef.current === reqKey && loadSeqRef.current === reqSeq) {
+                        setDiagnostic(diagData);
+                      }
+                    })
+                    .catch((err: any) => {
+                      if (activeIdentityKeyRef.current === reqKey) {
+                        onToastRef.current('error', `刷新实时诊断失败：${err?.message || err}`);
+                      }
+                    });
                 }}
                 onToast={onToast}
               />
@@ -1806,4 +1863,4 @@ export const ContainerDrawer: React.FC<ContainerDrawerProps> = ({
       />
     </div>
   );
-};
+});

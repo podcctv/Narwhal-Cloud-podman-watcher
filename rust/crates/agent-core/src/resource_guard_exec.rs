@@ -78,22 +78,7 @@ fn container_identity_strings(c: &ContainerSample) -> (&str, String) {
     (identity, inst_id)
 }
 
-pub(crate) fn read_container_memory_psi(
-    proc_root: &Path,
-    cgroup_root: &Path,
-    c: &ContainerSample,
-) -> PsiSample {
-    let (identity, _) = container_identity_strings(c);
-    let Ok(boundary) = resolve_safe_container_cgroup(
-        proc_root,
-        cgroup_root,
-        c.pid,
-        &c.runtime,
-        identity,
-        &c.name,
-    ) else {
-        return PsiSample::default();
-    };
+pub(crate) fn read_memory_psi_from_boundary(boundary: &Path) -> PsiSample {
     match cgroup_probe::read_psi(&boundary.join("memory.pressure")) {
         PsiStatus::Ready { some, .. } => PsiSample {
             avg10: some.as_ref().map(|s| s.avg10),
@@ -103,21 +88,7 @@ pub(crate) fn read_container_memory_psi(
     }
 }
 
-pub(crate) fn read_container_memory_high(
-    proc_root: &Path,
-    cgroup_root: &Path,
-    c: &ContainerSample,
-) -> Option<u64> {
-    let (identity, _) = container_identity_strings(c);
-    let boundary = resolve_safe_container_cgroup(
-        proc_root,
-        cgroup_root,
-        c.pid,
-        &c.runtime,
-        identity,
-        &c.name,
-    )
-    .ok()?;
+pub(crate) fn read_memory_high_from_boundary(boundary: &Path) -> Option<u64> {
     let raw = fs::read_to_string(boundary.join("memory.high")).ok()?;
     let trimmed = raw.trim();
     if trimmed == "max" {
@@ -149,23 +120,8 @@ fn parse_io_max_fields(tokens: &[&str]) -> Option<IoMaxLimits> {
     Some(lim)
 }
 
-pub(crate) fn read_container_io_max_map(
-    proc_root: &Path,
-    cgroup_root: &Path,
-    c: &ContainerSample,
-) -> HashMap<String, IoMaxLimits> {
+pub(crate) fn read_io_max_map_from_boundary(boundary: &Path) -> HashMap<String, IoMaxLimits> {
     let mut out = HashMap::new();
-    let (identity, _) = container_identity_strings(c);
-    let Ok(boundary) = resolve_safe_container_cgroup(
-        proc_root,
-        cgroup_root,
-        c.pid,
-        &c.runtime,
-        identity,
-        &c.name,
-    ) else {
-        return out;
-    };
     let Ok(raw) = fs::read_to_string(boundary.join("io.max")) else {
         return out;
     };

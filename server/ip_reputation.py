@@ -256,6 +256,7 @@ def check_ip(
         ttl = 0
     else:
         ttl = ERROR_CACHE_SECONDS
+    conn.execute("BEGIN IMMEDIATE")
     conn.execute(
         "INSERT OR REPLACE INTO ip_reputation_cache(ip,result_json,checked_at,expires_at) VALUES(?,?,?,?)",
         (ip, json.dumps(result, ensure_ascii=False, separators=(",", ":")), now, now + ttl),

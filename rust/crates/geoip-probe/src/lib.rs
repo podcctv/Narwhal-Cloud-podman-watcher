@@ -4,13 +4,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const MAX_METADATA_SEARCH: usize = 128 * 1024;
 const MAX_POINTER_DEPTH: usize = 16;
 
-static DB_CACHE: OnceLock<Mutex<Option<(String, MmdbDb)>>> = OnceLock::new();
+static DB_CACHE: OnceLock<Mutex<Option<(String, Arc<MmdbDb>)>>> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct MmdbDb {
@@ -434,30 +434,26 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-pub fn is_country_ip(db_path: &Path, ip: IpAddr, expected_country: &str) -> bool {
+fn load_cached_db(db_path: &Path) -> Result<Arc<MmdbDb>, String> {
     let path_str = db_path.to_string_lossy().to_string();
     let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
-    let db = {
-        let mut guard = match cache.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        let needs_load = match guard.as_ref() {
-            Some((cached_path, _)) => cached_path != &path_str,
-            None => true,
-        };
-        if needs_load {
-            let Ok(bytes) = fs::read(db_path) else {
-                return false;
-            };
-            let Ok(parsed) = MmdbDb::from_bytes(bytes) else {
-                return false;
-            };
-            *guard = Some((path_str, parsed));
-        }
-        guard.as_ref().map(|(_, db)| db.clone())
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
     };
-    let Some(db) = db else {
+    if let Some((cached_path, db)) = guard.as_ref() {
+        if cached_path == &path_str {
+            return Ok(Arc::clone(db));
+        }
+    }
+    let bytes = fs::read(db_path).map_err(|e| format!("cannot read db: {e}"))?;
+    let parsed = Arc::new(MmdbDb::from_bytes(bytes)?);
+    *guard = Some((path_str, Arc::clone(&parsed)));
+    Ok(parsed)
+}
+
+pub fn is_country_ip(db_path: &Path, ip: IpAddr, expected_country: &str) -> bool {
+    let Ok(db) = load_cached_db(db_path) else {
         return false;
     };
     db.lookup_country(ip)
@@ -465,40 +461,10 @@ pub fn is_country_ip(db_path: &Path, ip: IpAddr, expected_country: &str) -> bool
 }
 
 pub fn lookup_countries(db_path: &Path, ips: &[String]) -> String {
-    let path_str = db_path.to_string_lossy().to_string();
-    let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
-    let db = {
-        let mut guard = match cache.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        let needs_load = match guard.as_ref() {
-            Some((cached_path, _)) => cached_path != &path_str,
-            None => true,
-        };
-        if needs_load {
-            let bytes = match fs::read(db_path) {
-                Ok(b) => b,
-                Err(e) => {
-                    return format!(
-                        "{{\"available\":false,\"error\":{}}}",
-                        json_escape(&format!("cannot read db: {e}"))
-                    );
-                }
-            };
-            let parsed = match MmdbDb::from_bytes(bytes) {
-                Ok(d) => d,
-                Err(e) => {
-                    return format!(
-                        "{{\"available\":false,\"error\":{}}}",
-                        json_escape(&e)
-                    );
-                }
-            };
-            *guard = Some((path_str, parsed.clone()));
-            parsed
-        } else {
-            guard.as_ref().unwrap().1.clone()
+    let db = match load_cached_db(db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            return format!("{{\"available\":false,\"error\":{}}}", json_escape(&e));
         }
     };
 
@@ -630,5 +596,24 @@ mod tests {
             db.lookup_country("8.8.8.8".parse().unwrap()).as_deref(),
             Some("US")
         );
+    }
+
+    #[test]
+    fn test_is_country_ip_caches_arc_handle() {
+        let dir = std::env::temp_dir().join(format!("narwhal_geoip_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.mmdb");
+        fs::write(&db_path, build_minimal_mmdb_v4_24bit()).unwrap();
+
+        let ip_us: IpAddr = "1.2.3.4".parse().unwrap();
+        let ip_none: IpAddr = "128.0.0.1".parse().unwrap();
+        assert!(is_country_ip(&db_path, ip_us, "US"));
+        // Remove file to confirm subsequent lookups reuse cached Arc<MmdbDb>.
+        let _ = fs::remove_file(&db_path);
+        assert!(is_country_ip(&db_path, ip_us, "us"));
+        assert!(!is_country_ip(&db_path, ip_none, "US"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -140,6 +140,13 @@ def _update_rate_limits_from_headers(headers: Any) -> None:
 
 def init_db(conn: sqlite3.Connection) -> None:
     """Initialize schema for host automated reachability checks."""
+    try:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_reach_hist_checked_at'"
+        ).fetchone() is not None:
+            return
+    except Exception:
+        pass
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS host_reachability (
         host_id TEXT PRIMARY KEY,
@@ -221,6 +228,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         for col_name, col_def in hist_v6_cols:
             if col_name not in hist_cols:
                 conn.execute(f"ALTER TABLE host_reachability_history ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reach_hist_checked_at ON host_reachability_history(checked_at)")
     except Exception as e:
         logger.debug(f"Dual-stack column migration: {e}")
 
@@ -1130,8 +1138,8 @@ def perform_host_reach_check(conn: sqlite3.Connection, host_id: str) -> Optional
                 verdict=excluded.verdict, verdict_label=excluded.verdict_label, verdict_desc=excluded.verdict_desc,
                 stats_json=excluded.stats_json, results_json=excluded.results_json, checked_at=excluded.checked_at,
                 target_v6=excluded.target_v6, port_v6=excluded.port_v6, protocol_v6=excluded.protocol_v6,
-                verdict_v6=excluded.verdict_v6, verdict_label_v6=excluded.verdict_label_v6, verdict_desc=excluded.verdict_desc,
-                stats_json_v6=excluded.stats_json_v6, results_json=excluded.results_json_v6, checked_at_v6=excluded.checked_at_v6
+                verdict_v6=excluded.verdict_v6, verdict_label_v6=excluded.verdict_label_v6, verdict_desc_v6=excluded.verdict_desc_v6,
+                stats_json_v6=excluded.stats_json_v6, results_json_v6=excluded.results_json_v6, checked_at_v6=excluded.checked_at_v6
         """, (
             host_id, primary_target, port, summary_v4["protocol"], summary_v4["verdict"], summary_v4["verdict_label"],
             summary_v4["verdict_desc"], json.dumps(summary_v4["stats"]), json.dumps(summary_v4["results"]), now,
@@ -1288,11 +1296,23 @@ def attach(app: FastAPI, db_factory: Callable[[], sqlite3.Connection], verify_si
             total_active_row = conn.execute("SELECT count(*) FROM hosts WHERE last_seen > ?", (now - 1800,)).fetchone()
             total_active = total_active_row[0] if total_active_row else 0
 
-            # Batch extract trend points for sparklines (up to 24 per host)
+            # Batch extract trend points for sparklines (up to 24 most recent per host)
             history_by_host: dict[str, list[dict[str, Any]]] = {}
             for h in conn.execute(
-                "SELECT host_id, verdict, stats_json, checked_at "
-                "FROM host_reachability_history ORDER BY checked_at ASC"
+                """
+                SELECT host_id, verdict, stats_json, checked_at
+                FROM (
+                    SELECT
+                        host_id,
+                        verdict,
+                        stats_json,
+                        checked_at,
+                        ROW_NUMBER() OVER (PARTITION BY host_id ORDER BY checked_at DESC, id DESC) AS rn
+                    FROM host_reachability_history
+                )
+                WHERE rn <= 24
+                ORDER BY host_id ASC, rn DESC
+                """
             ).fetchall():
                 hid = h["host_id"]
                 if hid not in history_by_host:
@@ -1309,8 +1329,6 @@ def attach(app: FastAPI, db_factory: Callable[[], sqlite3.Connection], verify_si
                     "cn_ms": round(float(cn_ms), 1) if cn_ms is not None else None,
                     "global_ms": round(float(gl_ms), 1) if gl_ms is not None else None,
                 })
-                if len(history_by_host[hid]) > 24:
-                    history_by_host[hid].pop(0)
 
             rows = conn.execute("SELECT * FROM host_reachability ORDER BY checked_at DESC").fetchall()
             items = []
@@ -1414,33 +1432,41 @@ def attach(app: FastAPI, db_factory: Callable[[], sqlite3.Connection], verify_si
     async def save_reachability_settings(request: Request) -> JSONResponse:
         if not getattr(request.state, "dashboard_user", None):
             raise HTTPException(status_code=401, detail="请登录后再修改配置")
-        conn = db_factory()
+        data = {}
         try:
-            init_db(conn)
-            data = {}
+            data = await request.json()
+        except Exception:
+            pass
+        api_key = str(data.get("globalping_api_key") or data.get("api_key") or "").strip()
+
+        def _save_sync() -> bool:
+            conn = db_factory()
             try:
-                data = await request.json()
-            except Exception:
-                pass
-            api_key = str(data.get("globalping_api_key") or data.get("api_key") or "").strip()
-            now = int(time.time())
-            if api_key:
-                conn.execute(
-                    "INSERT INTO system_settings(key, value, updated_at) VALUES('globalping_api_key', ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                    (api_key, now),
-                )
-            else:
-                conn.execute("DELETE FROM system_settings WHERE key = 'globalping_api_key'")
-            conn.commit()
-            sync_rate_limits(api_key, force=True)
-            return JSONResponse(content={
-                "ok": True,
-                "message": "Globalping API Key 配置已成功更新并同步配额",
-                "quota": _get_quota_payload(conn),
-            })
-        finally:
-            conn.close()
+                init_db(conn)
+                now = int(time.time())
+                conn.execute("BEGIN IMMEDIATE")
+                if api_key:
+                    conn.execute(
+                        "INSERT INTO system_settings(key, value, updated_at) VALUES('globalping_api_key', ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (api_key, now),
+                    )
+                else:
+                    conn.execute("DELETE FROM system_settings WHERE key = 'globalping_api_key'")
+                conn.commit()
+                return bool(get_globalping_api_key(conn))
+            finally:
+                conn.close()
+
+        api_key_configured = await asyncio.to_thread(_save_sync)
+        await asyncio.to_thread(sync_rate_limits, api_key, True)
+        quota = _get_quota_payload(None)
+        quota["api_key_configured"] = api_key_configured
+        return JSONResponse(content={
+            "ok": True,
+            "message": "Globalping API Key 配置已成功更新并同步配额",
+            "quota": quota,
+        })
 
     @app.get("/api/v1/reachability/host/{host_id}")
     def get_reachability_host(host_id: str, request: Request) -> JSONResponse:
